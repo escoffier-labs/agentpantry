@@ -62,7 +62,8 @@ func TestProfileUnitFileName(t *testing.T) {
 		}
 		seen[name] = path
 		for _, r := range strings.TrimSuffix(name, ".service") {
-			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-') {
+			safe := r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '_' || r == '-'
+			if !safe {
 				t.Fatalf("unit name %q has an unsafe character %q", name, r)
 			}
 		}
