@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
@@ -63,8 +64,14 @@ type Syncer struct {
 	lockedPath            string
 	lockedBinding         state.Binding
 	bindingMismatchWarned bool
-	fullResend            bool
-	Clock                 state.Clock
+	// readerWarned holds the last warning printed per failing reader, and
+	// oversizedWarned the oversized items already reported, so a failure that
+	// lasts many cycles is logged once per episode instead of once per cycle.
+	readerWarned    map[string]string
+	oversizedWarned map[string]bool
+	oversizedNow    map[string]bool
+	fullResend      bool
+	Clock           state.Clock
 
 	// AfterSync, if set, is called at the end of each successful SyncOnce.
 	// sent reports whether any frames were written. The counts include upserts
@@ -230,16 +237,17 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		return err
 	}
 	s.loadBaseline()
+	s.oversizedNow = nil
 	var allCookies []cookie.Cookie
 	var cookieErr error
 	for i, v := range s.Vaults {
 		cs, err := v.ReadCookies(ctx)
 		if err != nil {
 			desc := describeReadError(readerKind(v, i), err)
-			fmt.Fprintln(os.Stderr, "agentpantry: cookie source unavailable this cycle:", desc)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			s.warnReader("cookie", desc)
 			cookieErr = &readerUnavailable{description: desc, cause: err}
 			break
 		}
@@ -252,6 +260,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	curCookies := s.prev
 	var cookieDiff cookie.Diff
 	if cookieErr == nil {
+		s.readerRecovered("cookie")
 		curCookies = cookie.NewSnapshot(allCookies)
 		cookieDiff = curCookies.DiffFrom(s.prev)
 	}
@@ -263,10 +272,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	for i, r := range s.Secrets {
 		ss, err := r.ReadSecrets(ctx)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "agentpantry: secrets source unavailable this cycle:", describeReadError(readerKind(r, i), err))
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			s.warnReader("secrets", describeReadError(readerKind(r, i), err))
 			secretsUnavailable = true
 			break
 		}
@@ -282,6 +291,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	// reader order.
 	var collisions []string
 	if !secretsUnavailable {
+		s.readerRecovered("secrets")
 		collisions = secretCollisions(perReader, kinds)
 	}
 
@@ -327,16 +337,17 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		for i, r := range s.Storage {
 			items, err := r.ReadStorage(ctx)
 			if err != nil {
-				fmt.Fprintln(os.Stderr, "agentpantry: localStorage source unavailable this cycle:", describeReadError(readerKind(r, i), err))
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
+				s.warnReader("localStorage", describeReadError(readerKind(r, i), err))
 				storageUnavailable = true
 				break
 			}
 			allItems = append(allItems, items...)
 		}
 		if !storageUnavailable {
+			s.readerRecovered("localStorage")
 			permitted := allItems[:0]
 			for _, it := range allItems {
 				if host, ok := webstorage.OriginHost(it.Origin); ok && s.Policy.Permit(host) {
@@ -354,6 +365,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if err := s.sendPayload(ctx, p, &result); err != nil {
 		return err
 	}
+	s.oversizedWarned = s.oversizedNow
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -397,7 +409,11 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		st := s.diskState
 		droppedTombstones := 0
 		now := s.now().Unix()
-		st.LastSyncUnix = now
+		// A cycle that could not read the cookies is not a completed sync:
+		// status should keep showing when the last full one happened.
+		if cookieErr == nil {
+			st.LastSyncUnix = now
+		}
 		if result.sent {
 			st.LastSentUnix = now
 			st.Cookies = result.cookies
@@ -463,6 +479,36 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	return cookieErr
 }
 
+// watchKey is the form a watched path is compared in. Windows paths are
+// case-insensitive, and fsnotify reports the on-disk spelling there, which
+// can differ from the configured one.
+func watchKey(p string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
+// warnReader prints a reader failure once per episode: again only when the
+// description changes or after the reader has recovered.
+func (s *Syncer) warnReader(kind, desc string) {
+	if s.readerWarned[kind] == desc {
+		return
+	}
+	if s.readerWarned == nil {
+		s.readerWarned = map[string]string{}
+	}
+	s.readerWarned[kind] = desc
+	fmt.Fprintf(os.Stderr, "agentpantry: %s source unavailable, leaving synced data untouched until it recovers: %s\n", kind, desc)
+}
+
+func (s *Syncer) readerRecovered(kind string) {
+	if _, failing := s.readerWarned[kind]; failing {
+		delete(s.readerWarned, kind)
+		fmt.Fprintf(os.Stderr, "agentpantry: %s source available again\n", kind)
+	}
+}
+
 func (s *Syncer) now() time.Time {
 	if s.Clock != nil {
 		return s.Clock.Now()
@@ -487,25 +533,41 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 	defer w.Close()
 	watched := make(map[string]bool) // true for a whole directory or a direct watch
 	files := make(map[string]bool)
+	addFile := func(p string) {
+		// A directory watch survives atomic replacement of the file and
+		// sees updates to the SQLite journal and WAL.
+		k := watchKey(p)
+		files[k], files[k+"-wal"], files[k+"-journal"] = true, true, true
+		dir := watchKey(filepath.Dir(p))
+		if _, exists := watched[dir]; !exists {
+			watched[dir] = false
+		}
+	}
 	for _, p := range paths {
 		p = filepath.Clean(p)
 		info, err := os.Stat(p)
 		if errors.Is(err, os.ErrNotExist) || (err == nil && info.Mode().IsRegular()) {
-			// A directory watch survives atomic replacement of the file and
-			// sees updates to the SQLite journal and WAL.
-			files[p], files[p+"-wal"], files[p+"-journal"] = true, true, true
-			dir := filepath.Dir(p)
-			if _, exists := watched[dir]; !exists {
-				watched[dir] = false
+			addFile(p)
+			// A symlinked store is written through its target, and those
+			// events carry the target's path, so watch that directory too.
+			if real, rerr := filepath.EvalSymlinks(p); rerr == nil && filepath.Clean(real) != p {
+				addFile(filepath.Clean(real))
 			}
 		} else if err != nil {
 			return err
 		} else {
-			watched[p] = true
+			watched[watchKey(p)] = true
 		}
 	}
 	for p := range watched {
 		if err := w.Add(p); err != nil {
+			// A profile directory that does not exist yet must not stop the
+			// sources that do: skip it, and let the periodic resync pick the
+			// store up once it appears.
+			if errors.Is(err, os.ErrNotExist) {
+				fmt.Fprintf(os.Stderr, "agentpantry: not watching %q: directory does not exist; relying on the periodic resync\n", p)
+				continue
+			}
 			return err
 		}
 	}
@@ -531,7 +593,7 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 			if !ok {
 				return nil
 			}
-			name := filepath.Clean(event.Name)
+			name := watchKey(filepath.Clean(event.Name))
 			if !files[name] && !watched[name] && !watched[filepath.Dir(name)] {
 				continue
 			}

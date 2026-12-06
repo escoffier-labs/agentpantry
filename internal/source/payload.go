@@ -36,7 +36,15 @@ func (s *Syncer) sendPayload(ctx context.Context, p wire.Payload, result *payloa
 			len(p.Secrets.Upserts) + len(p.Secrets.Deletes) +
 			len(p.Storage.Upserts) + len(p.Storage.Deletes)
 		if count == 1 {
-			warnOversizedItem(p)
+			// The item is retried every cycle, so report it once, not each time.
+			line := oversizedItemLine(p)
+			if s.oversizedNow == nil {
+				s.oversizedNow = map[string]bool{}
+			}
+			s.oversizedNow[line] = true
+			if !s.oversizedWarned[line] {
+				fmt.Fprint(os.Stderr, line)
+			}
 			result.skipped = append(result.skipped, p)
 			return nil
 		}
@@ -88,27 +96,28 @@ func splitItems[T any](items []T, remaining *int) ([]T, []T) {
 	}
 }
 
-func warnOversizedItem(p wire.Payload) {
-	const warning = "agentpantry: skipping oversized %s %q\n"
+func oversizedItemLine(p wire.Payload) string {
+	const warning = "agentpantry: skipping oversized %s %q until it fits in one frame\n"
 	switch {
 	case len(p.Cookies.Upserts) != 0:
 		item := p.Cookies.Upserts[0]
-		fmt.Fprintf(os.Stderr, warning, "cookie", item.Host+" "+item.Name)
+		return fmt.Sprintf(warning, "cookie", item.Host+" "+item.Name)
 	case len(p.Cookies.Deletes) != 0:
 		host, rest, _ := strings.Cut(p.Cookies.Deletes[0], "\x00")
 		name, _, _ := strings.Cut(rest, "\x00")
-		fmt.Fprintf(os.Stderr, warning, "cookie deletion", host+" "+name)
+		return fmt.Sprintf(warning, "cookie deletion", host+" "+name)
 	case len(p.Secrets.Upserts) != 0:
-		fmt.Fprintf(os.Stderr, warning, "secret", p.Secrets.Upserts[0].Name)
+		return fmt.Sprintf(warning, "secret", p.Secrets.Upserts[0].Name)
 	case len(p.Secrets.Deletes) != 0:
-		fmt.Fprintf(os.Stderr, warning, "secret deletion", p.Secrets.Deletes[0])
+		return fmt.Sprintf(warning, "secret deletion", p.Secrets.Deletes[0])
 	case len(p.Storage.Upserts) != 0:
 		item := p.Storage.Upserts[0]
-		fmt.Fprintf(os.Stderr, warning, "localStorage item", item.Origin+" "+item.Key)
+		return fmt.Sprintf(warning, "localStorage item", item.Origin+" "+item.Key)
 	case len(p.Storage.Deletes) != 0:
 		origin, key, _ := strings.Cut(p.Storage.Deletes[0], "\x00")
-		fmt.Fprintf(os.Stderr, warning, "localStorage deletion", origin+" "+key)
+		return fmt.Sprintf(warning, "localStorage deletion", origin+" "+key)
 	}
+	return ""
 }
 
 // keepPrevious undoes the candidate snapshot change for an unsent item.
