@@ -285,8 +285,10 @@ On the sink (agent machine):
 agentpantry init --role sink
 agentpantry keygen          # or: agentpantry pair --role sink --bind <sink-address>:8787
 # copy ~/.config/agentpantry/psk.key to the source machine
-# pair listens on 127.0.0.1:8787 by default. For another machine, use --bind
-# <sink-address>:8787, or configure peer to a reachable address over your VPN.
+# pair listens on 127.0.0.1:8787 unless you pass --bind. That flag only moves
+# the one-time pairing listener; it does not change where the sink listens.
+# edit config.toml: set peer to the sink's bind address, reachable from the
+# source, e.g. over your VPN
 agentpantry doctor
 agentpantry sink
 ```
@@ -309,7 +311,7 @@ agentpantry source
 | Platform | Chromium file reader | Other supported source readers |
 |---|---|---|
 | Linux | Yes, using the Secret Service or fixed `peanuts` fallback | Firefox and CDP |
-| Windows | Yes, using DPAPI and the profile's `Local State` | Firefox and CDP |
+| Windows | Pre-app-bound (v10) cookies only, using DPAPI and the profile's `Local State`. App-bound (v20) cookies from Chrome 127 and later are skipped, so use CDP for those | Firefox and CDP |
 | macOS | No Keychain reader is implemented | Firefox and CDP only |
 
 ## Reference

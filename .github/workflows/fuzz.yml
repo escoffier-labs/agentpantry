@@ -11,10 +11,19 @@ permissions:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - run: ./scripts/fuzz-all.sh
+      # Go writes a crashing input to testdata/fuzz/<Target>/ on the runner.
+      # Print it so the reproducer survives the job.
+      - name: Print crashing inputs
+        if: failure()
+        run: |
+          git ls-files --others --exclude-standard -- '*testdata/fuzz/*' | while read -r f; do
+            echo "== $f"
+            cat "$f"
+          done
