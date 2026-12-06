@@ -469,7 +469,7 @@ func cmdSource(args []string) error {
 		syncer.Sealer = sealer
 		syncer.Out = os.Stdout
 		if *once {
-			fmt.Fprintf(os.Stderr, "source: syncing once from %d store(s), streaming frame to stdout\n", len(paths))
+			fmt.Fprintf(os.Stderr, "source: syncing once from %d store(s), streaming frames to stdout\n", len(paths))
 			return syncOnce()
 		}
 		fmt.Fprintf(os.Stderr, "source: watching %d store(s), streaming frames to stdout\n", len(paths))

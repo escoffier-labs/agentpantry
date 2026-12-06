@@ -2,12 +2,12 @@ package source
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -67,8 +67,8 @@ type Syncer struct {
 	Clock                 state.Clock
 
 	// AfterSync, if set, is called at the end of each successful SyncOnce.
-	// sent reports whether a frame was written; cookies/secrets/storage are the
-	// upsert counts in that frame (0 when nothing was sent).
+	// sent reports whether any frames were written. The counts include upserts
+	// across all frames written in the cycle.
 	AfterSync func(sent bool, cookies, secrets, storage int)
 
 	// AfterPayload, if set, is called after a non-empty frame is written.
@@ -349,16 +349,60 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 	}
 
-	commitPrev := func(sent bool) error {
+	p := wire.Payload{Cookies: cookieDiff, Secrets: secretDiff, Storage: storageDiff}
+	var result payloadResult
+	if err := s.sendPayload(ctx, p, &result); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Keep the last sent value for an oversized update, and the last sent
+	// entry for an oversized delete. A fresh oversized item remains absent.
+	unsentSecrets := make(map[string]bool)
+	for _, skipped := range result.skipped {
+		for _, item := range skipped.Cookies.Upserts {
+			keepPrevious(curCookies.Cookies, s.prev.Cookies, cookie.Key(item))
+		}
+		for _, key := range skipped.Cookies.Deletes {
+			keepPrevious(curCookies.Cookies, s.prev.Cookies, key)
+		}
+		for _, item := range skipped.Secrets.Upserts {
+			keepPrevious(curSecrets.Secrets, s.prevSecrets.Secrets, item.Name)
+			unsentSecrets[item.Name] = true
+		}
+		for _, name := range skipped.Secrets.Deletes {
+			keepPrevious(curSecrets.Secrets, s.prevSecrets.Secrets, name)
+			unsentSecrets[name] = true
+		}
+		for _, item := range skipped.Storage.Upserts {
+			keepPrevious(curStorage.Items, s.prevStorage.Items, webstorage.Key(item))
+		}
+		for _, key := range skipped.Storage.Deletes {
+			keepPrevious(curStorage.Items, s.prevStorage.Items, key)
+		}
+	}
+	var pendingBaseline []string
+	if len(unsentSecrets) != 0 {
+		newDeletes = slices.DeleteFunc(newDeletes, func(name string) bool { return unsentSecrets[name] })
+		for _, name := range s.baselineNames {
+			if unsentSecrets[name] {
+				pendingBaseline = append(pendingBaseline, name)
+			}
+		}
+	}
+
+	commitPrev := func() error {
 		st := s.diskState
 		droppedTombstones := 0
 		now := s.now().Unix()
 		st.LastSyncUnix = now
-		if sent {
+		if result.sent {
 			st.LastSentUnix = now
-			st.Cookies = len(cookieDiff.Upserts)
-			st.Secrets = len(secretDiff.Upserts)
-			st.Storage = len(storageDiff.Upserts)
+			st.Cookies = result.cookies
+			st.Secrets = result.secrets
+			st.Storage = result.storage
 		}
 		if secretsCommitted {
 			binding := s.Binding
@@ -383,6 +427,11 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			for name := range curSecrets.Secrets {
 				st.ExportedSecrets = append(st.ExportedSecrets, name)
 			}
+			for _, name := range pendingBaseline {
+				if _, present := curSecrets.Secrets[name]; !present {
+					st.ExportedSecrets = append(st.ExportedSecrets, name)
+				}
+			}
 			sort.Strings(st.ExportedSecrets)
 		}
 		// An invalid state file is replaced only after a fully successful secret
@@ -398,7 +447,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		s.prev = curCookies
 		if secretsCommitted {
 			s.prevSecrets = curSecrets
-			s.baselineNames = nil
+			s.baselineNames = pendingBaseline
 			s.fullResend = false
 		}
 		if storageCommitted {
@@ -407,32 +456,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		return nil
 	}
 
-	p := wire.Payload{Cookies: cookieDiff, Secrets: secretDiff, Storage: storageDiff}
-	if p.IsEmpty() {
-		if err := commitPrev(false); err != nil {
-			return err
-		}
-		s.afterSync(false, 0, 0, 0)
-		return cookieErr
-	}
-	raw, err := json.Marshal(p)
-	if err != nil {
+	if err := commitPrev(); err != nil {
 		return err
 	}
-	frame, err := s.Sealer.Seal(raw)
-	if err != nil {
-		return err
-	}
-	if err := transport.WriteFrame(s.Out, frame); err != nil {
-		return err
-	}
-	if err := commitPrev(true); err != nil {
-		return err
-	}
-	s.afterSync(true, len(cookieDiff.Upserts), len(secretDiff.Upserts), len(storageDiff.Upserts))
-	if s.AfterPayload != nil {
-		s.AfterPayload(p)
-	}
+	s.afterSync(result.sent, result.cookies, result.secrets, result.storage)
 	return cookieErr
 }
 
