@@ -12,7 +12,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func fakeCDPServer(t *testing.T) *httptest.Server {
+func fakeCDPSinglePageServer(t *testing.T, handle func(*websocket.Conn)) *httptest.Server {
 	t.Helper()
 	up := websocket.Upgrader{}
 	mux := http.NewServeMux()
@@ -28,6 +28,14 @@ func fakeCDPServer(t *testing.T) *httptest.Server {
 			return
 		}
 		defer c.Close()
+		handle(c)
+	})
+	return httptest.NewServer(mux)
+}
+
+func fakeCDPServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return fakeCDPSinglePageServer(t, func(c *websocket.Conn) {
 		var cmd struct {
 			ID     int    `json:"id"`
 			Method string `json:"method"`
@@ -66,7 +74,6 @@ func fakeCDPServer(t *testing.T) *httptest.Server {
 		}
 		c.WriteJSON(resp)
 	})
-	return httptest.NewServer(mux)
 }
 
 func TestCDPReadCookies(t *testing.T) {

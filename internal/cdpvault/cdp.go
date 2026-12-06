@@ -508,6 +508,38 @@ func (c *CDP) wsURL(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("no DevTools target with a websocket URL at %s", c.BaseURL)
 }
 
+const maxCDPWebsocketMessageBytes = 32 << 20
+
+func dialCDPWebsocket(ctx context.Context, ws string) (*websocket.Conn, error) {
+	conn, _, err := websocket.DefaultDialer.DialContext(ctx, ws, nil)
+	if err != nil {
+		return nil, err
+	}
+	conn.SetReadLimit(maxCDPWebsocketMessageBytes)
+	return conn, nil
+}
+
+func writeCDPJSON(ctx context.Context, conn *websocket.Conn, msg any) error {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		deadline = time.Now().Add(30 * time.Second)
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		return fmt.Errorf("set write deadline: %w", err)
+	}
+	return conn.WriteJSON(msg)
+}
+
+func readCDPJSON(conn *websocket.Conn, dst any) error {
+	err := conn.ReadJSON(dst)
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) {
+		// A peer can include sensitive data in its reason for closing.
+		return &websocket.CloseError{Code: closeErr.Code}
+	}
+	return err
+}
+
 type cdpCookie struct {
 	Name     string  `json:"name"`
 	Value    string  `json:"value"`
@@ -594,13 +626,13 @@ func (c *CDP) WriteCookies(ctx context.Context, cookies []cookie.Cookie) (int, e
 	if err != nil {
 		return skippedExpired, err
 	}
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, ws, nil)
+	conn, err := dialCDPWebsocket(ctx, ws)
 	if err != nil {
 		return skippedExpired, fmt.Errorf("dial devtools websocket: %w", err)
 	}
 	defer conn.Close()
 
-	if err := conn.WriteJSON(map[string]any{
+	if err := writeCDPJSON(ctx, conn, map[string]any{
 		"id":     1,
 		"method": "Storage.setCookies",
 		"params": map[string]any{"cookies": params},
@@ -619,11 +651,10 @@ func (c *CDP) WriteCookies(ctx context.Context, cookies []cookie.Cookie) (int, e
 		var msg struct {
 			ID    int `json:"id"`
 			Error *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
+				Code int `json:"code"`
 			} `json:"error"`
 		}
-		if err := conn.ReadJSON(&msg); err != nil {
+		if err := readCDPJSON(conn, &msg); err != nil {
 			return skippedExpired, err
 		}
 		if msg.ID != 1 {
@@ -696,12 +727,12 @@ type lsCapture struct {
 const lsExpr = `(function(){try{return JSON.stringify({o:location.origin,e:Object.entries(window.localStorage)})}catch(e){return JSON.stringify({o:location.origin,e:[]})}})()`
 
 func (c *CDP) readOnePageStorage(ctx context.Context, ws string) (lsCapture, error) {
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, ws, nil)
+	conn, err := dialCDPWebsocket(ctx, ws)
 	if err != nil {
 		return lsCapture{}, fmt.Errorf("dial devtools websocket: %w", err)
 	}
 	defer conn.Close()
-	if err := conn.WriteJSON(map[string]any{
+	if err := writeCDPJSON(ctx, conn, map[string]any{
 		"id":     1,
 		"method": "Runtime.evaluate",
 		"params": map[string]any{"expression": lsExpr, "returnByValue": true},
@@ -728,7 +759,7 @@ func (c *CDP) readOnePageStorage(ctx context.Context, ws string) (lsCapture, err
 				Code int `json:"code"`
 			} `json:"error"`
 		}
-		if err := conn.ReadJSON(&msg); err != nil {
+		if err := readCDPJSON(conn, &msg); err != nil {
 			return lsCapture{}, err
 		}
 		if msg.ID != 1 {
@@ -754,12 +785,12 @@ func (c *CDP) readOnePageStorage(ctx context.Context, ws string) (lsCapture, err
 // the matching id. It returns the CDP error code (0 on success) so a caller can
 // treat a per-item rejection as best-effort. err covers only transport failures.
 // The browser's error message is withheld so it cannot leak stored values.
-func wsRoundtrip(conn *websocket.Conn, id int, method string, params any) (int, error) {
+func wsRoundtrip(ctx context.Context, conn *websocket.Conn, id int, method string, params any) (int, error) {
 	msg := map[string]any{"id": id, "method": method}
 	if params != nil {
 		msg["params"] = params
 	}
-	if err := conn.WriteJSON(msg); err != nil {
+	if err := writeCDPJSON(ctx, conn, msg); err != nil {
 		return 0, err
 	}
 	for {
@@ -769,7 +800,7 @@ func wsRoundtrip(conn *websocket.Conn, id int, method string, params any) (int, 
 				Code int `json:"code"`
 			} `json:"error"`
 		}
-		if err := conn.ReadJSON(&resp); err != nil {
+		if err := readCDPJSON(conn, &resp); err != nil {
 			return 0, err
 		}
 		if resp.ID != id {
@@ -797,7 +828,7 @@ func (c *CDP) WriteStorage(ctx context.Context, items []webstorage.Item) (int, e
 	if err != nil {
 		return 0, err
 	}
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, ws, nil)
+	conn, err := dialCDPWebsocket(ctx, ws)
 	if err != nil {
 		return 0, fmt.Errorf("dial devtools websocket: %w", err)
 	}
@@ -810,7 +841,7 @@ func (c *CDP) WriteStorage(ctx context.Context, items []webstorage.Item) (int, e
 		return 0, fmt.Errorf("set read deadline: %w", err)
 	}
 
-	if code, err := wsRoundtrip(conn, 1, "DOMStorage.enable", nil); err != nil {
+	if code, err := wsRoundtrip(ctx, conn, 1, "DOMStorage.enable", nil); err != nil {
 		return 0, err
 	} else if code != 0 {
 		return 0, fmt.Errorf("CDP rejected DOMStorage.enable (code %d)", code)
@@ -823,7 +854,7 @@ func (c *CDP) WriteStorage(ctx context.Context, items []webstorage.Item) (int, e
 			"key":       it.Key,
 			"value":     it.Value,
 		}
-		code, err := wsRoundtrip(conn, i+2, "DOMStorage.setDOMStorageItem", params)
+		code, err := wsRoundtrip(ctx, conn, i+2, "DOMStorage.setDOMStorageItem", params)
 		if err != nil {
 			return written, err
 		}
@@ -842,8 +873,8 @@ func (c *CDP) WriteStorage(ctx context.Context, items []webstorage.Item) (int, e
 // evalValue runs a Runtime.evaluate whose expression returns a string, and
 // returns that string. An in-page exception yields ("", nil) so callers can treat
 // it as "not ready / not set" rather than fatal. Values are never logged.
-func (c *CDP) evalValue(conn *websocket.Conn, id int, expr string) (string, error) {
-	if err := conn.WriteJSON(map[string]any{
+func (c *CDP) evalValue(ctx context.Context, conn *websocket.Conn, id int, expr string) (string, error) {
+	if err := writeCDPJSON(ctx, conn, map[string]any{
 		"id":     id,
 		"method": "Runtime.evaluate",
 		"params": map[string]any{"expression": expr, "returnByValue": true},
@@ -863,7 +894,7 @@ func (c *CDP) evalValue(conn *websocket.Conn, id int, expr string) (string, erro
 				Code int `json:"code"`
 			} `json:"error"`
 		}
-		if err := conn.ReadJSON(&msg); err != nil {
+		if err := readCDPJSON(conn, &msg); err != nil {
 			return "", err
 		}
 		if msg.ID != id {
@@ -1192,7 +1223,7 @@ func (c *CDP) seedFrameUntil(ctx context.Context, ws, origin string, pairs [][2]
 	}
 	readinessCtx, cancelReadiness := context.WithDeadline(ctx, readinessDeadline)
 	defer cancelReadiness()
-	conn, _, err := websocket.DefaultDialer.DialContext(readinessCtx, ws, nil)
+	conn, err := dialCDPWebsocket(readinessCtx, ws)
 	if err != nil {
 		if expiryErr, expired := readinessExpiry(); expired {
 			if expiryErr != nil {
@@ -1219,7 +1250,7 @@ func (c *CDP) seedFrameUntil(ctx context.Context, ws, origin string, pairs [][2]
 		if expiryErr, expired := readinessExpiry(); expired {
 			return 0, expiryErr
 		}
-		val, err := c.evalValue(conn, id, `JSON.stringify({o:location.origin,r:document.readyState})`)
+		val, err := c.evalValue(readinessCtx, conn, id, `JSON.stringify({o:location.origin,r:document.readyState})`)
 		id++
 		if err != nil {
 			if expiryErr, expired := readinessExpiry(); expired {
@@ -1283,7 +1314,7 @@ func (c *CDP) seedFrameUntil(ctx context.Context, ws, origin string, pairs [][2]
 		case <-mutationDone:
 		}
 	}()
-	val, err := c.evalValue(conn, id, expr)
+	val, err := c.evalValue(ctx, conn, id, expr)
 	close(mutationDone)
 	if err != nil {
 		if err := ctx.Err(); err != nil {
@@ -1345,7 +1376,7 @@ func (c *CDP) ReadCookies(ctx context.Context) ([]cookie.Cookie, error) {
 	if err != nil {
 		return nil, err
 	}
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, ws, nil)
+	conn, err := dialCDPWebsocket(ctx, ws)
 	if err != nil {
 		return nil, fmt.Errorf("dial devtools websocket: %w", err)
 	}
@@ -1355,7 +1386,7 @@ func (c *CDP) ReadCookies(ctx context.Context) ([]cookie.Cookie, error) {
 	// returns partitioned (CHIPS) cookies. With no browserContextId param it
 	// targets the default context. Network.getAllCookies silently dropped a
 	// real claude.ai sessionKey during dogfooding.
-	if err := conn.WriteJSON(map[string]any{"id": 1, "method": "Storage.getCookies"}); err != nil {
+	if err := writeCDPJSON(ctx, conn, map[string]any{"id": 1, "method": "Storage.getCookies"}); err != nil {
 		return nil, err
 	}
 
@@ -1377,11 +1408,10 @@ func (c *CDP) ReadCookies(ctx context.Context) ([]cookie.Cookie, error) {
 				Cookies []cdpCookie `json:"cookies"`
 			} `json:"result"`
 			Error *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
+				Code int `json:"code"`
 			} `json:"error"`
 		}
-		if err := conn.ReadJSON(&msg); err != nil {
+		if err := readCDPJSON(conn, &msg); err != nil {
 			return nil, err
 		}
 		if msg.ID != 1 {
