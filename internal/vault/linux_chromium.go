@@ -85,7 +85,7 @@ func (v *LinuxChromium) ReadCookies(ctx context.Context) ([]cookie.Cookie, error
 		return nil, err
 	}
 	if skipped > 0 {
-		fmt.Fprintf(os.Stderr, "agentpantry: skipped %d cookie(s) that failed to decrypt (wrong keyring passphrase or foreign rows)\n", skipped)
+		fmt.Fprintf(os.Stderr, "agentpantry: skipped %d cookie(s) that failed to decrypt (wrong keyring passphrase, an unsupported keystore such as xdg portal, or foreign rows). If every cookie is skipped, prefer a CDP source.\n", skipped)
 	}
 	if garbage > 0 {
 		fmt.Fprintf(os.Stderr, "warning: %d cookie value(s) decrypted to non-printable bytes; the profile may use an unsupported keystore (e.g. xdg portal). Prefer a CDP source.\n", garbage)

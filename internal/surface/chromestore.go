@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -149,55 +151,94 @@ func backupCookiesDB(path string) (string, error) {
 
 	now := time.Now().UTC()
 	base := fmt.Sprintf("%s.bak.%s", path, now.Format("20060102T150405Z"))
-	for i := 0; i < 100; i++ {
-		backupPath := base
-		if i > 0 {
-			backupPath = fmt.Sprintf("%s.%d", base, i)
+	name := func(i int) string {
+		if i == 0 {
+			return base
 		}
-		if _, err := os.Lstat(backupPath); err == nil {
-			continue
+		return fmt.Sprintf("%s.%d", base, i)
+	}
+	// Take the counter after the highest one in use for this second, never the
+	// first free one: pruning frees low counters, and reusing them would make a
+	// newer snapshot sort as older than its neighbours.
+	next := 0
+	for i := 0; i < maxBackupsPerSecond; i++ {
+		if _, err := os.Lstat(name(i)); err == nil {
+			next = i + 1
 		} else if !os.IsNotExist(err) {
 			return "", err
 		}
-		if err := privfile.Write(backupPath, data); err != nil {
-			return "", fmt.Errorf("write cookies backup: %w", err)
-		}
-		return backupPath, nil
 	}
-	return "", fmt.Errorf("could not create unique backup path for %s", path)
+	if next >= maxBackupsPerSecond {
+		return "", fmt.Errorf("could not create unique backup path for %s", path)
+	}
+	backupPath := name(next)
+	if err := privfile.Write(backupPath, data); err != nil {
+		return "", fmt.Errorf("write cookies backup: %w", err)
+	}
+	return backupPath, nil
 }
 
+// maxBackupsPerSecond bounds the counter appended to same-second snapshots.
+const maxBackupsPerSecond = 100
+
+// cookieBackupName matches the part after "<base>.bak." in names written by
+// backupCookiesDB: a UTC second, plus a counter when several land in one second.
+var cookieBackupName = regexp.MustCompile(`^(\d{8}T\d{6}Z)(?:\.(\d{1,2}))?$`)
+
+// pruneCookieBackups bounds the snapshots backupCookiesDB leaves beside path.
+// It keeps the oldest one, which holds the profile as it was before this tool
+// first wrote to it, and the four newest. Only names in the exact shape this
+// package writes are considered, so a manual copy such as Cookies.bak.orig is
+// never touched. Age comes from the name, not the mtime, so a touched or
+// restored file cannot change which snapshots survive. Best effort: a failure
+// to list or remove never fails the write.
 func pruneCookieBackups(path, newBackup string) {
-	const keepOtherBackups = 4 // The snapshot for this Apply always gets one of the five slots.
+	const keepNewest = 4
 	dir := filepath.Dir(path)
 	prefix := filepath.Base(path) + ".bak."
-	newName := filepath.Base(newBackup)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
 
-	var backups []os.FileInfo
+	type backup struct {
+		name  string
+		stamp string
+		seq   int
+	}
+	var backups []backup
 	for _, entry := range entries {
-		name := entry.Name()
-		if name == newName || !strings.HasPrefix(name, prefix) {
+		rest, ok := strings.CutPrefix(entry.Name(), prefix)
+		if !ok {
 			continue
 		}
-		info, err := os.Lstat(filepath.Join(dir, name))
-		if err == nil && info.Mode().IsRegular() {
-			backups = append(backups, info)
+		m := cookieBackupName.FindStringSubmatch(rest)
+		if m == nil {
+			continue
 		}
+		info, err := os.Lstat(filepath.Join(dir, entry.Name()))
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		seq, _ := strconv.Atoi(m[2]) // "" is the first snapshot of its second
+		backups = append(backups, backup{name: entry.Name(), stamp: m[1], seq: seq})
+	}
+	if len(backups) <= keepNewest+1 {
+		return
 	}
 	sort.Slice(backups, func(i, j int) bool {
-		a, b := backups[i], backups[j]
-		if a.ModTime().Equal(b.ModTime()) {
-			return a.Name() > b.Name()
+		if backups[i].stamp != backups[j].stamp {
+			return backups[i].stamp < backups[j].stamp
 		}
-		return a.ModTime().After(b.ModTime())
+		return backups[i].seq < backups[j].seq
 	})
-	for _, old := range backups[min(keepOtherBackups, len(backups)):] {
-		candidate := filepath.Join(dir, old.Name())
-		if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() && os.SameFile(old, info) {
+	current := filepath.Base(newBackup)
+	for _, old := range backups[1 : len(backups)-keepNewest] {
+		if old.name == current {
+			continue // a clock step backwards must not cost this call its snapshot
+		}
+		candidate := filepath.Join(dir, old.name)
+		if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() {
 			_ = os.Remove(candidate)
 		}
 	}
@@ -222,6 +263,8 @@ func (s *ChromeStore) Apply(d cookie.Diff) error {
 
 	// Offline-profile safety (#39 / #26 alignment): snapshot the Cookies DB
 	// before any mutation. A failed write must leave this backup intact.
+	// Pruning runs here, not after commit, so a write that fails every cycle
+	// cannot fill the profile directory; the oldest snapshot is never pruned.
 	backup, err := backupCookiesDB(s.path)
 	if err != nil {
 		return err
