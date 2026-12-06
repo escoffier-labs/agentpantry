@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -187,9 +188,9 @@ func filterSecrets(in []secret.Secret, p policy.Names) []secret.Secret {
 	return out
 }
 
-// readerKind labels reader i for collision reports.
-func readerKind(r SecretReader, i int) string {
-	if k, ok := r.(KindedSecretReader); ok {
+// readerKind labels reader i for diagnostics.
+func readerKind(r any, i int) string {
+	if k, ok := r.(interface{ Kind() string }); ok {
 		return k.Kind()
 	}
 	return fmt.Sprintf("reader#%d", i)
@@ -229,10 +230,17 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	}
 	s.loadBaseline()
 	var allCookies []cookie.Cookie
-	for _, v := range s.Vaults {
+	var cookieErr error
+	for i, v := range s.Vaults {
 		cs, err := v.ReadCookies(ctx)
 		if err != nil {
-			return err
+			desc := describeReadError(readerKind(v, i), err)
+			fmt.Fprintln(os.Stderr, "agentpantry: cookie source unavailable this cycle:", desc)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			cookieErr = &readerUnavailable{description: desc, cause: err}
+			break
 		}
 		for _, c := range cs {
 			if s.Policy.Permit(c.Host) {
@@ -240,8 +248,12 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			}
 		}
 	}
-	curCookies := cookie.NewSnapshot(allCookies)
-	cookieDiff := curCookies.DiffFrom(s.prev)
+	curCookies := s.prev
+	var cookieDiff cookie.Diff
+	if cookieErr == nil {
+		curCookies = cookie.NewSnapshot(allCookies)
+		cookieDiff = curCookies.DiffFrom(s.prev)
+	}
 
 	var allSecrets []secret.Secret
 	perReader := make([][]secret.Secret, 0, len(s.Secrets))
@@ -250,6 +262,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	for i, r := range s.Secrets {
 		ss, err := r.ReadSecrets(ctx)
 		if err != nil {
+			fmt.Fprintln(os.Stderr, "agentpantry: secrets source unavailable this cycle:", describeReadError(readerKind(r, i), err))
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			secretsUnavailable = true
 			break
 		}
@@ -276,12 +292,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		// Same unavailable semantics as a failed read: no secret diff, so the
 		// sink keeps what it has and no deletes are sent. Cookies still proceed.
 		fmt.Fprintf(os.Stderr, "agentpantry: secret name collision across sources, leaving synced secrets untouched this cycle: %s\n", strings.Join(collisions, "; "))
-	} else if secretsUnavailable {
-		// A source secrets read failed (e.g. a vanished/unmounted dir). Leave the
-		// already-synced secrets on the sink untouched this cycle instead of
-		// emitting deletes for everything. Cookies still proceed.
-		fmt.Fprintln(os.Stderr, "agentpantry: secrets source unavailable this cycle, leaving synced secrets untouched")
-	} else {
+	} else if !secretsUnavailable {
 		curSecrets = secret.NewSnapshot(filterSecrets(allSecrets, s.SecretPolicy))
 		secretDiff = curSecrets.DiffFrom(s.prevSecrets)
 		for _, name := range s.baselineNames {
@@ -312,20 +323,19 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if len(s.Storage) > 0 {
 		var allItems []webstorage.Item
 		storageUnavailable := false
-		for _, r := range s.Storage {
+		for i, r := range s.Storage {
 			items, err := r.ReadStorage(ctx)
 			if err != nil {
+				fmt.Fprintln(os.Stderr, "agentpantry: localStorage source unavailable this cycle:", describeReadError(readerKind(r, i), err))
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
 				storageUnavailable = true
 				break
 			}
 			allItems = append(allItems, items...)
 		}
-		if storageUnavailable {
-			// Mirror the secrets policy: a transient capture failure leaves the
-			// already-synced localStorage on the sink untouched this cycle
-			// instead of emitting deletes for everything.
-			fmt.Fprintln(os.Stderr, "agentpantry: localStorage source unavailable this cycle, leaving synced storage untouched")
-		} else {
+		if !storageUnavailable {
 			permitted := allItems[:0]
 			for _, it := range allItems {
 				if host, ok := webstorage.OriginHost(it.Origin); ok && s.Policy.Permit(host) {
@@ -402,7 +412,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			return err
 		}
 		s.afterSync(false, 0, 0, 0)
-		return nil
+		return cookieErr
 	}
 	raw, err := json.Marshal(p)
 	if err != nil {
@@ -422,7 +432,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if s.AfterPayload != nil {
 		s.AfterPayload(p)
 	}
-	return nil
+	return cookieErr
 }
 
 func (s *Syncer) now() time.Time {
@@ -453,7 +463,7 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 		}
 	}
 
-	if err := s.SyncOnce(ctx); err != nil {
+	if err := s.SyncOnce(ctx); err != nil && !errors.Is(err, ErrSourceUnavailable) {
 		return err
 	}
 
@@ -486,11 +496,11 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 			}
 			return err
 		case <-timerC:
-			if err := s.SyncOnce(ctx); err != nil {
+			if err := s.SyncOnce(ctx); err != nil && !errors.Is(err, ErrSourceUnavailable) {
 				return err
 			}
 		case <-resyncC:
-			if err := s.SyncOnce(ctx); err != nil {
+			if err := s.SyncOnce(ctx); err != nil && !errors.Is(err, ErrSourceUnavailable) {
 				return err
 			}
 		}
