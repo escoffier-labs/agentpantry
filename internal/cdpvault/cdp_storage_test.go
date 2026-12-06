@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -134,5 +135,46 @@ func TestReadStorageSkipsFailingPage(t *testing.T) {
 	}
 	if len(items) != 1 || items[0].Origin != "https://github.com" {
 		t.Fatalf("a failing page must be skipped, not fatal: %+v", items)
+	}
+}
+
+func TestReadStorageCountsUniqueItemsAgainstCaps(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		firstCount  int
+		secondCount int
+		value       string
+		want        int
+	}{
+		{name: "per_origin", firstCount: 400, secondCount: 513, value: "fixture", want: 512},
+		{name: "total_bytes", firstCount: 20, secondCount: 32, value: strings.Repeat("x", 256<<10), want: 31},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entries := make([][2]string, tc.secondCount)
+			for i := range entries {
+				entries[i] = [2]string{strconv.Itoa(i), tc.value}
+			}
+			first := append([][2]string(nil), entries[:tc.firstCount]...)
+			// The value from the later tab should replace the earlier value.
+			first[0][1] = "earlier"
+			server := fakeCDPStorageServer(t, []fakeStoragePage{
+				{id: "A", origin: "https://example.com", entries: first},
+				{id: "B", origin: "https://example.com", entries: entries},
+			})
+			defer server.Close()
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			items, err := (&CDP{BaseURL: server.URL}).ReadStorage(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(items) != tc.want {
+				t.Fatalf("accepted %d distinct items, want %d", len(items), tc.want)
+			}
+			if items[0].Value != tc.value || items[tc.want-1].Key != strconv.Itoa(tc.want-1) {
+				t.Error("expected the latest value and the last item that fits the cap")
+			}
+		})
 	}
 }

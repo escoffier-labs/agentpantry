@@ -129,18 +129,18 @@ func toStorageStateCookie(c cookie.Cookie) storageStateCookie {
 		Expires:  expires,
 		HTTPOnly: c.IsHTTPOnly,
 		Secure:   c.IsSecure,
-		SameSite: sameSiteName(c.SameSite),
+		SameSite: sameSiteName(c.SameSite, c.IsSecure),
 	}
 }
 
-func sameSiteName(code int) string {
-	switch code {
-	case 2:
+func sameSiteName(code int, secure bool) string {
+	switch {
+	case code == 2:
 		return "Strict"
-	case 1:
-		return "Lax"
-	default:
+	case code == 0 && secure:
 		return "None"
+	default:
+		return "Lax"
 	}
 }
 

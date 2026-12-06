@@ -12,7 +12,7 @@ import (
 	"github.com/gorilla/websocket"
 )
 
-func fakeCDPServer(t *testing.T) *httptest.Server {
+func fakeCDPSinglePageServer(t *testing.T, handle func(*websocket.Conn)) *httptest.Server {
 	t.Helper()
 	up := websocket.Upgrader{}
 	mux := http.NewServeMux()
@@ -28,6 +28,14 @@ func fakeCDPServer(t *testing.T) *httptest.Server {
 			return
 		}
 		defer c.Close()
+		handle(c)
+	})
+	return httptest.NewServer(mux)
+}
+
+func fakeCDPServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return fakeCDPSinglePageServer(t, func(c *websocket.Conn) {
 		var cmd struct {
 			ID     int    `json:"id"`
 			Method string `json:"method"`
@@ -52,6 +60,9 @@ func fakeCDPServer(t *testing.T) *httptest.Server {
 						"expires": 1637000000.0, "secure": true, "httpOnly": true, "sameSite": "Lax"},
 					{"name": "s", "value": "sess", "domain": "api.example.com", "path": "/",
 						"expires": -1.0, "secure": false, "httpOnly": false, "sameSite": "None"},
+					{"name": "unspecified", "domain": "example.com", "path": "/"},
+					{"name": "unrecognized", "domain": "example.com", "path": "/", "sameSite": "Future"},
+					{"name": "strict", "domain": "example.com", "path": "/", "sameSite": "Strict"},
 					// Partitioned (CHIPS) httpOnly cookie: Network.getAllCookies
 					// drops these; Storage.getCookies returns them with a
 					// partitionKey field.
@@ -63,7 +74,6 @@ func fakeCDPServer(t *testing.T) *httptest.Server {
 		}
 		c.WriteJSON(resp)
 	})
-	return httptest.NewServer(mux)
 }
 
 func TestCDPReadCookies(t *testing.T) {
@@ -75,8 +85,8 @@ func TestCDPReadCookies(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cs) != 3 {
-		t.Fatalf("want 3 cookies, got %d", len(cs))
+	if len(cs) != 6 {
+		t.Fatalf("want 6 cookies, got %d", len(cs))
 	}
 	var sid cookie.Cookie
 	for _, ck := range cs {
@@ -90,7 +100,11 @@ func TestCDPReadCookies(t *testing.T) {
 	if sid.ExpiresUTC != cookie.ExpiresFromUnix(1637000000) {
 		t.Fatalf("expiry not converted: %d", sid.ExpiresUTC)
 	}
+	wantSameSite := map[string]int{"sid": 1, "s": 0, "unspecified": -1, "unrecognized": -1, "strict": 2, "sessionKey": 0}
 	for _, ck := range cs {
+		if want, ok := wantSameSite[ck.Name]; !ok || ck.SameSite != want {
+			t.Errorf("cookie %q SameSite = %d, want %d", ck.Name, ck.SameSite, want)
+		}
 		if ck.Name == "s" && ck.ExpiresUTC != 0 {
 			t.Fatalf("session cookie expiry should be 0, got %d", ck.ExpiresUTC)
 		}
@@ -127,19 +141,20 @@ func TestCDPReadCookiesIncludesPartitioned(t *testing.T) {
 
 func TestSameSiteString(t *testing.T) {
 	cases := []struct {
-		code int
-		want string
-		ok   bool
+		code   int
+		secure bool
+		want   string
 	}{
-		{code: 0, want: "None", ok: true},
-		{code: 1, want: "Lax", ok: true},
-		{code: 2, want: "Strict", ok: true},
-		{code: 99, want: "", ok: false},
+		{code: 0, secure: true, want: "None"},
+		{code: 0, want: ""},
+		{code: 1, want: "Lax"},
+		{code: 2, want: "Strict"},
+		{code: -1, secure: true, want: ""},
+		{code: 99, want: ""},
 	}
 	for _, tc := range cases {
-		got, ok := sameSiteString(tc.code)
-		if got != tc.want || ok != tc.ok {
-			t.Fatalf("sameSiteString(%d) = %q, %v; want %q, %v", tc.code, got, ok, tc.want, tc.ok)
+		if got := sameSiteString(tc.code, tc.secure); got != tc.want {
+			t.Errorf("sameSiteString(%d, %t) = %q, want %q", tc.code, tc.secure, got, tc.want)
 		}
 	}
 }
@@ -174,6 +189,10 @@ func TestCDPWriteCookiesUsesStorageSetCookiesAndSkipsExpired(t *testing.T) {
 	skipped, err := c.WriteCookies(context.Background(), []cookie.Cookie{
 		{Host: "example.com", Name: "sid", Value: "keep", Path: "/", IsSecure: true, IsHTTPOnly: true, SameSite: 2, ExpiresUTC: cookie.ExpiresFromUnix(1893456000)},
 		{Host: "api.example.com", Name: "session", Value: "keep-session", Path: "/", SameSite: 1},
+		{Host: "example.com", Name: "unspecified", SameSite: -1},
+		{Host: "example.com", Name: "unrecognized", SameSite: 99},
+		{Host: "example.com", Name: "insecure-none", SameSite: 0},
+		{Host: "example.com", Name: "secure-none", SameSite: 0, IsSecure: true},
 		{Host: "expired.example.com", Name: "old", Value: "drop", Path: "/", SameSite: 1, ExpiresUTC: cookie.ExpiresFromUnix(946684800)},
 	})
 	if err != nil {
@@ -195,8 +214,8 @@ func TestCDPWriteCookiesUsesStorageSetCookiesAndSkipsExpired(t *testing.T) {
 	if !ok {
 		t.Fatalf("params.cookies missing or wrong type: %#v", params["cookies"])
 	}
-	if len(cookies) != 2 {
-		t.Fatalf("Storage.setCookies got %d cookies, want 2: %#v", len(cookies), cookies)
+	if len(cookies) != 6 {
+		t.Fatalf("Storage.setCookies got %d cookies, want 6", len(cookies))
 	}
 	first := cookies[0].(map[string]any)
 	if first["name"] != "sid" || first["value"] != "keep" || first["domain"] != "example.com" ||
@@ -212,6 +231,15 @@ func TestCDPWriteCookiesUsesStorageSetCookiesAndSkipsExpired(t *testing.T) {
 	}
 	if _, ok := second["expires"]; ok {
 		t.Fatalf("session cookie should omit expires: %#v", second)
+	}
+	for _, raw := range cookies[2:5] {
+		params := raw.(map[string]any)
+		if _, ok := params["sameSite"]; ok {
+			t.Errorf("cookie %q should omit sameSite", params["name"])
+		}
+	}
+	if params := cookies[5].(map[string]any); params["name"] != "secure-none" || params["sameSite"] != "None" {
+		t.Error("secure cookie should keep explicit SameSite=None")
 	}
 }
 
