@@ -529,21 +529,23 @@ func sameSiteCode(s string) int {
 		return 2
 	case "Lax":
 		return 1
-	default:
+	case "None":
 		return 0
+	default:
+		return -1
 	}
 }
 
-func sameSiteString(code int) (string, bool) {
-	switch code {
-	case 2:
-		return "Strict", true
-	case 1:
-		return "Lax", true
-	case 0:
-		return "None", true
+func sameSiteString(code int, secure bool) string {
+	switch {
+	case code == 2:
+		return "Strict"
+	case code == 1:
+		return "Lax"
+	case code == 0 && secure:
+		return "None"
 	default:
-		return "", false
+		return ""
 	}
 }
 
@@ -570,17 +572,13 @@ func (c *CDP) WriteCookies(ctx context.Context, cookies []cookie.Cookie) (int, e
 			skippedExpired++
 			continue
 		}
-		sameSite, ok := sameSiteString(ck.SameSite)
-		if !ok {
-			return skippedExpired, fmt.Errorf("cookie %s@%s has unsupported SameSite code %d", ck.Name, ck.Host, ck.SameSite)
-		}
 		path := ck.Path
 		if path == "" {
 			path = "/"
 		}
 		param := cdpSetCookieParam{
 			Name: ck.Name, Value: ck.Value, Domain: ck.Host, Path: path,
-			Secure: ck.IsSecure, HTTPOnly: ck.IsHTTPOnly, SameSite: sameSite,
+			Secure: ck.IsSecure, HTTPOnly: ck.IsHTTPOnly, SameSite: sameSiteString(ck.SameSite, ck.IsSecure),
 		}
 		if ck.ExpiresUTC > 0 {
 			exp := float64(cookie.ExpiresUnix(ck.ExpiresUTC))

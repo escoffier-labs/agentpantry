@@ -83,11 +83,34 @@ func TestStorageStateWritesPlaywrightShape(t *testing.T) {
 	}
 
 	csrf := byName["csrf"]
-	if csrf["sameSite"] != "None" {
-		t.Fatalf("csrf sameSite = %v, want None", csrf["sameSite"])
+	if csrf["sameSite"] != "Lax" {
+		t.Fatalf("csrf sameSite = %v, want Lax", csrf["sameSite"])
 	}
 	if csrf["expires"].(float64) != -1 {
 		t.Fatalf("session cookie expires = %v, want -1", csrf["expires"])
+	}
+}
+
+func TestStorageStateSameSite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		code   int
+		secure bool
+		want   string
+	}{
+		{name: "strict", code: 2, want: "Strict"},
+		{name: "lax", code: 1, want: "Lax"},
+		{name: "secure_none", code: 0, secure: true, want: "None"},
+		{name: "insecure_none", code: 0, want: "Lax"},
+		{name: "unspecified", code: -1, secure: true, want: "Lax"},
+		{name: "unknown", code: 99, want: "Lax"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := toStorageStateCookie(cookie.Cookie{SameSite: tc.code, IsSecure: tc.secure}).SameSite
+			if got != tc.want {
+				t.Errorf("SameSite = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
