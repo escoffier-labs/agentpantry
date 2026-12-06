@@ -183,17 +183,31 @@ const maxBackupsPerSecond = 100
 
 // cookieBackupName matches the part after "<base>.bak." in names written by
 // backupCookiesDB: a UTC second, plus a counter when several land in one second.
-var cookieBackupName = regexp.MustCompile(`^(\d{8}T\d{6}Z)(?:\.(\d{1,2}))?$`)
+var cookieBackupName = regexp.MustCompile(`^(\d{8}T\d{6}Z)(?:\.([1-9]\d?))?$`)
+
+// firstBackupMarker is the suffix of the file that records which snapshot was
+// the first one taken. Its name is not a snapshot name, so it is never pruned.
+const firstBackupMarker = ".agentpantry-first-backup"
 
 // pruneCookieBackups bounds the snapshots backupCookiesDB leaves beside path.
-// It keeps the oldest one, which holds the profile as it was before this tool
-// first wrote to it, and the four newest. Only names in the exact shape this
-// package writes are considered, so a manual copy such as Cookies.bak.orig is
-// never touched. Age comes from the name, not the mtime, so a touched or
+// It keeps the snapshot this call just made, the first snapshot ever taken,
+// which holds the profile as it was before this tool wrote to it, and the
+// three newest of the rest.
+//
+// The first snapshot is protected by name, recorded once in
+// "<base>.agentpantry-first-backup", not by its place in the ordering: a clock that steps
+// backwards produces snapshots that sort before it. When the record does not
+// exist yet (first write, or snapshots left by an earlier version) the oldest
+// snapshot by name is recorded.
+//
+// Only names in the exact shape this package writes are considered, so a
+// manual copy such as Cookies.bak.orig is never touched. A copy named
+// Cookies.bak.<UTC second> by hand has that shape and is treated as one of
+// the tool's. Age comes from the name, not the mtime, so a touched or
 // restored file cannot change which snapshots survive. Best effort: a failure
-// to list or remove never fails the write.
+// to list, record or remove never fails the write.
 func pruneCookieBackups(path, newBackup string) {
-	const keepNewest = 4
+	const keepNewest = 3 // besides the new snapshot and the first one
 	dir := filepath.Dir(path)
 	prefix := filepath.Base(path) + ".bak."
 	entries, err := os.ReadDir(dir)
@@ -205,6 +219,7 @@ func pruneCookieBackups(path, newBackup string) {
 		name  string
 		stamp string
 		seq   int
+		info  os.FileInfo
 	}
 	var backups []backup
 	for _, entry := range entries {
@@ -221,9 +236,9 @@ func pruneCookieBackups(path, newBackup string) {
 			continue
 		}
 		seq, _ := strconv.Atoi(m[2]) // "" is the first snapshot of its second
-		backups = append(backups, backup{name: entry.Name(), stamp: m[1], seq: seq})
+		backups = append(backups, backup{name: entry.Name(), stamp: m[1], seq: seq, info: info})
 	}
-	if len(backups) <= keepNewest+1 {
+	if len(backups) == 0 {
 		return
 	}
 	sort.Slice(backups, func(i, j int) bool {
@@ -232,13 +247,35 @@ func pruneCookieBackups(path, newBackup string) {
 		}
 		return backups[i].seq < backups[j].seq
 	})
-	current := filepath.Base(newBackup)
-	for _, old := range backups[1 : len(backups)-keepNewest] {
-		if old.name == current {
-			continue // a clock step backwards must not cost this call its snapshot
+
+	markerPath := path + firstBackupMarker
+	first := ""
+	if raw, err := os.ReadFile(markerPath); err == nil { // #nosec G304 -- fixed name beside the operator-configured cookie store.
+		// The record is only ever compared with listed names, never opened.
+		first = strings.TrimSpace(string(raw))
+	} else if os.IsNotExist(err) {
+		first = backups[0].name
+		if privfile.Write(markerPath, []byte(first+"\n")) != nil {
+			return // without the record, prune nothing rather than guess later
 		}
+	} else {
+		return
+	}
+
+	current := filepath.Base(newBackup)
+	var rest []backup
+	for _, b := range backups {
+		if b.name != current && b.name != first {
+			rest = append(rest, b)
+		}
+	}
+	if len(rest) <= keepNewest {
+		return
+	}
+	for _, old := range rest[:len(rest)-keepNewest] {
 		candidate := filepath.Join(dir, old.name)
-		if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() {
+		// Remove only the file that was listed: not something swapped in since.
+		if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() && os.SameFile(info, old.info) {
 			_ = os.Remove(candidate)
 		}
 	}
@@ -264,7 +301,8 @@ func (s *ChromeStore) Apply(d cookie.Diff) error {
 	// Offline-profile safety (#39 / #26 alignment): snapshot the Cookies DB
 	// before any mutation. A failed write must leave this backup intact.
 	// Pruning runs here, not after commit, so a write that fails every cycle
-	// cannot fill the profile directory; the oldest snapshot is never pruned.
+	// cannot fill the profile directory. The snapshot taken here and the
+	// first one ever taken are never pruned.
 	backup, err := backupCookiesDB(s.path)
 	if err != nil {
 		return err

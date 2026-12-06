@@ -650,8 +650,68 @@ func TestPruneCookieBackupsOrdersByNameNotMtime(t *testing.T) {
 		"Cookies.bak.20261201T100000Z.11",
 		"Cookies.bak.20261201T100000Z.8",
 		"Cookies.bak.20261201T100000Z.9",
+		"Cookies" + firstBackupMarker,
 	}
+	sort.Strings(want)
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		t.Fatalf("survivors = %v, want %v", got, want)
+	}
+}
+
+// A clock that steps backwards produces snapshots that sort before the real
+// first one. Neither the call that writes such a snapshot nor any later call
+// may delete the first snapshot (the profile before this tool wrote to it).
+func TestPruneCookieBackupsKeepsFirstSnapshotWhenClockStepsBack(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Cookies")
+	write := func(name string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(dir, name)
+	}
+	survivors := func() []string {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, e := range entries {
+			got = append(got, e.Name())
+		}
+		sort.Strings(got)
+		return got
+	}
+	first := "Cookies.bak.20261201T100000Z"
+	pruneCookieBackups(path, write(first))   // the first write records it
+	write("Cookies.bak.20261201T100000Z.00") // not names this package writes
+	write("Cookies.bak.20261201T100000Z.05")
+	for _, name := range []string{
+		"Cookies.bak.20261201T110000Z", "Cookies.bak.20261201T120000Z",
+		"Cookies.bak.20261201T130000Z", "Cookies.bak.20261201T140000Z",
+		"Cookies.bak.20000101T000000Z", // clock at year 2000
+		"Cookies.bak.20000101T000001Z", // still wrong on the next write
+		"Cookies.bak.20261201T150000Z", // clock corrected
+	} {
+		pruneCookieBackups(path, write(name))
+	}
+	want := []string{
+		"Cookies.bak.20261201T100000Z",
+		"Cookies.bak.20261201T100000Z.00",
+		"Cookies.bak.20261201T100000Z.05",
+		"Cookies.bak.20261201T120000Z",
+		"Cookies.bak.20261201T130000Z",
+		"Cookies.bak.20261201T140000Z",
+		"Cookies.bak.20261201T150000Z",
+		"Cookies" + firstBackupMarker,
+	}
+	sort.Strings(want)
+	if got := survivors(); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("survivors:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if raw, err := os.ReadFile(path + firstBackupMarker); err != nil || strings.TrimSpace(string(raw)) != first {
+		t.Fatalf("first-snapshot record = %q, %v; want %q", raw, err, first)
 	}
 }
