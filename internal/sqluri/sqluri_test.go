@@ -21,31 +21,31 @@ func TestReadOnlyDSNShapes(t *testing.T) {
 			name: "posix absolute",
 			goos: "linux",
 			path: "/tmp/sidecar.db",
-			want: "file:///tmp/sidecar.db?mode=ro",
+			want: "file:///tmp/sidecar.db?mode=ro&_pragma=busy_timeout(5000)",
 		},
 		{
 			name: "posix space hash query",
 			goos: "linux",
 			path: "/tmp/a b#c?d.db",
-			want: "file:///tmp/a%20b%23c%3Fd.db?mode=ro",
+			want: "file:///tmp/a%20b%23c%3Fd.db?mode=ro&_pragma=busy_timeout(5000)",
 		},
 		{
 			name: "posix relative",
 			goos: "linux",
 			path: "rel/sidecar.db",
-			want: "file:rel/sidecar.db?mode=ro",
+			want: "file:rel/sidecar.db?mode=ro&_pragma=busy_timeout(5000)",
 		},
 		{
 			name: "windows drive",
 			goos: "windows",
 			path: `C:\fixtures\sidecar.db`,
-			want: "file:///C:/fixtures/sidecar.db?mode=ro",
+			want: "file:///C:/fixtures/sidecar.db?mode=ro&_pragma=busy_timeout(5000)",
 		},
 		{
 			name: "windows drive with space",
 			goos: "windows",
 			path: `C:\fixtures\My Docs\sidecar.db`,
-			want: "file:///C:/fixtures/My%20Docs/sidecar.db?mode=ro",
+			want: "file:///C:/fixtures/My%20Docs/sidecar.db?mode=ro&_pragma=busy_timeout(5000)",
 		},
 		{
 			name: "windows unc",
@@ -53,13 +53,13 @@ func TestReadOnlyDSNShapes(t *testing.T) {
 			path: `\\server\share\sidecar.db`,
 			// Empty authority + UNC path. file://server/... is rejected by modernc
 			// as "invalid uri authority".
-			want: "file:////server/share/sidecar.db?mode=ro",
+			want: "file:////server/share/sidecar.db?mode=ro&_pragma=busy_timeout(5000)",
 		},
 		{
 			name: "windows unc with space",
 			goos: "windows",
 			path: `\\server\share\My Docs\sidecar.db`,
-			want: "file:////server/share/My%20Docs/sidecar.db?mode=ro",
+			want: "file:////server/share/My%20Docs/sidecar.db?mode=ro&_pragma=busy_timeout(5000)",
 		},
 	}
 	for _, tt := range tests {
@@ -75,12 +75,65 @@ func TestReadOnlyDSNShapes(t *testing.T) {
 	}
 }
 
+func TestDSNsSetBusyTimeout(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "busy timeout.db")
+	for _, build := range []struct {
+		name string
+		dsn  func(string) (string, error)
+	}{
+		{"read-write", ReadWriteDSN},
+		{"read-only", ReadOnlyDSN},
+	} {
+		t.Run(build.name, func(t *testing.T) {
+			dsn, err := build.dsn(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", dsn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var got int
+			if err := db.QueryRow(`PRAGMA busy_timeout`).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != 5000 {
+				t.Fatalf("busy_timeout=%d, want 5000", got)
+			}
+		})
+	}
+}
+
+func TestReadWriteDSNShapes(t *testing.T) {
+	tests := []struct {
+		name, goos, path, want string
+	}{
+		{"posix absolute", "linux", "/tmp/sidecar.db", "file:///tmp/sidecar.db?_pragma=busy_timeout(5000)"},
+		{"posix special characters", "linux", "/tmp/a b#c?d.db", "file:///tmp/a%20b%23c%3Fd.db?_pragma=busy_timeout(5000)"},
+		{"relative", "linux", "rel/sidecar.db", "file:rel/sidecar.db?_pragma=busy_timeout(5000)"},
+		{"windows drive", "windows", `C:\fixtures\sidecar.db`, "file:///C:/fixtures/sidecar.db?_pragma=busy_timeout(5000)"},
+		{"windows UNC", "windows", `\\server\share\sidecar.db`, "file:////server/share/sidecar.db?_pragma=busy_timeout(5000)"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := readWriteDSN(tt.path, tt.goos)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Fatalf("readWriteDSN(%q, %s) = %q, want %q", tt.path, tt.goos, got, tt.want)
+			}
+		})
+	}
+}
+
 // TestReadOnlyDSNWindowsUNCModerncParse proves the authority bug against the
 // real modernc SQLite URI parser: file://server/... fails with invalid uri
 // authority, while the empty-authority form reaches path open (no authority error).
 func TestReadOnlyDSNWindowsUNCModerncParse(t *testing.T) {
 	const unc = `\\server\share\sidecar.db`
-	const buggy = "file://server/share/sidecar.db?mode=ro"
+	const buggy = "file://server/share/sidecar.db?mode=ro&_pragma=busy_timeout(5000)"
 
 	buggyErr := pingSQLiteDSN(t, buggy)
 	if buggyErr == nil || !strings.Contains(buggyErr.Error(), "invalid uri authority") {
@@ -114,7 +167,7 @@ func TestReadOnlyDSNWindowsDriveRelative(t *testing.T) {
 		}
 		// Reject the unresolved drive-relative URI form; Abs may legitimately
 		// yield the drive root (e.g. C:\sidecar.db) depending on process cwd.
-		if got == "file:///C:sidecar.db?mode=ro" {
+		if got == "file:///C:sidecar.db?mode=ro&_pragma=busy_timeout(5000)" {
 			t.Fatalf("unresolved drive-relative DSN: %q", got)
 		}
 		abs, err := filepath.Abs(driveRel)
@@ -144,7 +197,7 @@ func TestReadOnlyDSNWindowsDriveRelative(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != "file:///C:/fixtures/sidecar.db?mode=ro" {
+	if got != "file:///C:/fixtures/sidecar.db?mode=ro&_pragma=busy_timeout(5000)" {
 		t.Fatalf("absolute drive path = %q", got)
 	}
 }

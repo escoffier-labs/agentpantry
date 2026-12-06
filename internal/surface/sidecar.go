@@ -11,7 +11,6 @@ import (
 	"github.com/escoffier-labs/agentpantry/internal/cookie"
 	"github.com/escoffier-labs/agentpantry/internal/sqluri"
 	"github.com/escoffier-labs/agentpantry/internal/webstorage"
-	_ "modernc.org/sqlite"
 )
 
 // Sidecar is a plaintext SQLite surface, written 0600.
@@ -40,7 +39,7 @@ func NewSidecar(path string) (*Sidecar, error) {
 		return nil, err
 	}
 
-	db, err := sql.Open("sqlite", path)
+	db, err := sqluri.OpenReadWrite(path)
 	if err != nil {
 		return nil, err
 	}
