@@ -1,22 +1,22 @@
 # Repository Guidance
 
-Go 1.26 single-module CLI (`agentpantry`) that syncs browser cookies and named secrets from a daily-driver machine (source role) to an agent machine (sink role) over an encrypted byte stream. Single binary, role chosen by subcommand. Default branch is `master`.
+Go 1.27.4 single-module CLI (`agentpantry`) that syncs browser cookies and named secrets from a daily-driver machine (source role) to an agent machine (sink role) over an encrypted byte stream. Single binary, role chosen by subcommand. Default branch is `master`.
 
 ## Definition of Done
 Before reporting ANY change complete, run this and confirm it passes:
 ```
 ./scripts/verify
 ```
-It runs `make build`, `go vet ./...`, and `go test ./...` (includes `test/` integration tests).
+It checks gofmt, then runs `make build`, `go vet ./...`, and `go test ./...` (includes `test/` integration tests).
 
 Conditional gates not covered by the script:
 - `make windows` if you touched anything near a `_windows.go` / `_other.go` pair (`cmd/agentpantry/`, `internal/wincrypto`)
-- For security-relevant changes (parsers, framing, filesystem writes, cookie decoding): `make gosec`, `make vuln`, and the matching fuzz target, e.g. `make fuzz PKG=./internal/transport FUZZ=FuzzOpen`. Fuzz targets exist in `internal/{transport,surface,wire,vault,wincrypto,policy}`.
+- For security-relevant changes (parsers, framing, filesystem writes, cookie decoding): `make gosec`, `make vuln`, and the matching fuzz target, e.g. `make fuzz PKG=./internal/transport FUZZ=FuzzOpen`. Fuzz targets exist in `internal/{onepassword,wincrypto,runenv,policy,pair,wire,vault,config,receipt,state,transport,surface,sqluri}`.
 
 Report actual command results. If anything fails, quote the failure verbatim and do not claim success. CI additionally runs `go test -race ./...` on Linux and Windows, golangci-lint, govulncheck, and gosec; do not assume local green covers those.
 
 ## Code Map
-- Entry point: `cmd/agentpantry/main.go`. All logic under `internal/`: `source`, `sink`, `transport` (handshake, AES-256-GCM framing, replay counters), `cookie`, `vault`/`cdpvault`/`ffvault`/`wincrypto` (per-browser decryption), `policy`, `surface` (sink outputs), `secret`/`secretsrc`, `config`, `doctor`, `keyfile`, `service`, `state`, `wire`.
+- Entry point: `cmd/agentpantry/main.go`. All logic under `internal/`: `source`, `sink`, `transport` (handshake, AES-256-GCM framing, replay counters), `cookie`, `vault`/`cdpvault`/`ffvault`/`wincrypto` (per-browser decryption), `policy`, `surface` (sink outputs), `secret`/`secretsrc`, `config`, `doctor`, `keyfile`, `service`, `state`, `wire`, `browser` (automation browser), `dbcopy` (locked database snapshots), `keepass` (KeePass reader), `lane` (browser session checks), `onepassword` (service-account secret source), `pair` (SPAKE2 pairing), `privfile` (private file operations), `receipt` (sync audit log), `runenv` (child-process secret injection), `sqluri` (SQLite URI validation), `tailnet` (Tailscale identity gate), `webstorage` (localStorage capture and restore).
 - Cross-package integration tests: `test/`. Copyable configs: `examples/`. Threat model: `docs/threat-model.md`.
 - `make package` is the full release gate (test, vet, gosec, vuln, multi-platform build into `dist/`).
 

@@ -34,8 +34,8 @@ That script is the whole path and each step is a hard gate:
 
 - New backward-compatible commands, flags, or config keys: minor bump.
 - Bug/security fixes only: patch bump.
-- The `go.mod` `toolchain` directive and every `go-version` pin in
-  `.github/workflows/*.yml` move together (see the v0.6.0 toolchain bump).
+- The `go` version in `go.mod` and each workflow's `go-version-file: go.mod`
+  setting move together. Workflows read the version directly from `go.mod`.
 
 ## Updating the live binary without cutting a release
 

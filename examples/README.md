@@ -15,6 +15,9 @@ Use the same `psk.key` on both machines. Generate it on one side with
 - `source-firefox.toml`: Firefox source.
 - `source-cdp.toml`: Chrome DevTools Protocol source for app-bound Chrome.
 - `source-local-none.toml`: source-side doctor config for local script-driven captures.
+- `source-onepassword.toml`: source with a tagged 1Password service-account vault.
+- `source-keepass-receipts.toml`: source with KeePass secrets and local receipts.
+- `sink-tailnet.toml`: sink bound to its Tailscale IPv4 address with identity selectors.
 - `sink-hermes.toml`: Sink with the default sidecar plus a Hermes Agent bundle.
 - `sink-storagestate.toml`: Sink that keeps a Playwright/Puppeteer `storageState` file fresh for a scraping or job-hunting browser.
 - `sink-gh-openclaw.toml`: Sink adapters for GitHub CLI and OpenClaw.

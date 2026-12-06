@@ -4,11 +4,11 @@
 
 ## Checks
 
-- [ ] `go test ./...`
-- [ ] `go vet ./...`
+- [ ] `./scripts/verify` (gofmt, build, vet, test)
+- [ ] `go test -race ./...`
 - [ ] `make gosec`
 - [ ] `make vuln`
-- [ ] No PII, secrets, real private IPs, or machine-specific paths in the diff (content-guard clean)
+- [ ] No personal information, secrets, real private IP addresses, or machine-specific paths in the diff
 
 ## Security notes
 

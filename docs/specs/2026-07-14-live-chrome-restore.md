@@ -1,7 +1,7 @@
 # Spec: live-Chrome restore and launch helper (Slice 3)
 
 Date: 2026-07-14
-Status: draft (spec only)
+Status: implemented in v0.7.0
 Scope: finish the "authenticated live Chrome" story. Two deliverables plus an
 anti-bot pass. Follows Slice 2 (localStorage capture + restore into a
 storageState file / sidecar). Branch: `feat/live-cdp-localstorage` (stacked on
@@ -110,7 +110,7 @@ error paths. Real Chrome smoke test for B2 recorded in the PR.
 ## Open questions
 
 1. `--keep-open` default: foreground-and-wait vs. print endpoint and detach?
-   Leaning foreground-and-wait (Ctrl-C stops Chrome), with a `--print-endpoint`
+   Leaning foreground-and-wait (Ctrl-C stops Chrome), with a `--print-endpoint` (not built)
    for scripts.
 2. Should `agentpantry browser` also accept `-config` (derive sidecar + domains
    from a sink config) like `restore`? Leaning yes, for parity.

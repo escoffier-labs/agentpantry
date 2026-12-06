@@ -1,7 +1,7 @@
 # Spec: localStorage capture and restore (Slice 2)
 
 Date: 2026-07-14
-Status: draft (spec only; no code yet)
+Status: implemented in v0.7.0
 Scope: one feature across source, wire, sink, sidecar, and restore. Add browser
 `localStorage` to the sync so a Playwright/Puppeteer `storageState` (Slice 1) and
 a live automation Chrome wake up with the full session, not just cookies.
