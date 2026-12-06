@@ -135,14 +135,24 @@ func (s *Sidecar) Apply(d cookie.Diff) error {
 		return err
 	}
 	defer tx.Rollback()
+	upsert, err := tx.Prepare(`INSERT INTO cookies(host,name,path,value,expires_utc,is_secure,is_httponly,samesite)
+		VALUES(?,?,?,?,?,?,?,?)
+		ON CONFLICT(host,name,path) DO UPDATE SET
+			value=excluded.value, expires_utc=excluded.expires_utc,
+			is_secure=excluded.is_secure, is_httponly=excluded.is_httponly,
+			samesite=excluded.samesite`)
+	if err != nil {
+		return err
+	}
+	defer upsert.Close()
+	deleteStmt, err := tx.Prepare(`DELETE FROM cookies WHERE host=? AND name=? AND path=?`)
+	if err != nil {
+		return err
+	}
+	defer deleteStmt.Close()
 
 	for _, c := range d.Upserts {
-		_, err = tx.Exec(`INSERT INTO cookies(host,name,path,value,expires_utc,is_secure,is_httponly,samesite)
-			VALUES(?,?,?,?,?,?,?,?)
-			ON CONFLICT(host,name,path) DO UPDATE SET
-				value=excluded.value, expires_utc=excluded.expires_utc,
-				is_secure=excluded.is_secure, is_httponly=excluded.is_httponly,
-				samesite=excluded.samesite`,
+		_, err = upsert.Exec(
 			c.Host, c.Name, c.Path, c.Value, c.ExpiresUTC,
 			b2i(c.IsSecure), b2i(c.IsHTTPOnly), c.SameSite)
 		if err != nil {
@@ -151,7 +161,7 @@ func (s *Sidecar) Apply(d cookie.Diff) error {
 	}
 	for _, k := range d.Deletes {
 		host, name, path := keyParts(k)
-		if _, err = tx.Exec(`DELETE FROM cookies WHERE host=? AND name=? AND path=?`, host, name, path); err != nil {
+		if _, err = deleteStmt.Exec(host, name, path); err != nil {
 			return err
 		}
 	}
@@ -196,12 +206,21 @@ func (s *Sidecar) ApplyStorage(d webstorage.Diff) error {
 		return err
 	}
 	defer tx.Rollback()
+	upsert, err := tx.Prepare(`INSERT INTO localstorage(origin,"key",value)
+		VALUES(?,?,?)
+		ON CONFLICT(origin,"key") DO UPDATE SET value=excluded.value`)
+	if err != nil {
+		return err
+	}
+	defer upsert.Close()
+	deleteStmt, err := tx.Prepare(`DELETE FROM localstorage WHERE origin=? AND "key"=?`)
+	if err != nil {
+		return err
+	}
+	defer deleteStmt.Close()
 
 	for _, it := range d.Upserts {
-		if _, err = tx.Exec(`INSERT INTO localstorage(origin,"key",value)
-			VALUES(?,?,?)
-			ON CONFLICT(origin,"key") DO UPDATE SET value=excluded.value`,
-			it.Origin, it.Key, it.Value); err != nil {
+		if _, err = upsert.Exec(it.Origin, it.Key, it.Value); err != nil {
 			return err
 		}
 	}
@@ -210,7 +229,7 @@ func (s *Sidecar) ApplyStorage(d webstorage.Diff) error {
 		if !ok {
 			continue
 		}
-		if _, err = tx.Exec(`DELETE FROM localstorage WHERE origin=? AND "key"=?`, origin, key); err != nil {
+		if _, err = deleteStmt.Exec(origin, key); err != nil {
 			return err
 		}
 	}
