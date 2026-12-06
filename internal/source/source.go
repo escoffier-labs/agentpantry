@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -457,7 +458,26 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 		return err
 	}
 	defer w.Close()
+	watched := make(map[string]bool) // true for a whole directory or a direct watch
+	files := make(map[string]bool)
 	for _, p := range paths {
+		p = filepath.Clean(p)
+		info, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) || (err == nil && info.Mode().IsRegular()) {
+			// A directory watch survives atomic replacement of the file and
+			// sees updates to the SQLite journal and WAL.
+			files[p], files[p+"-wal"], files[p+"-journal"] = true, true, true
+			dir := filepath.Dir(p)
+			if _, exists := watched[dir]; !exists {
+				watched[dir] = false
+			}
+		} else if err != nil {
+			return err
+		} else {
+			watched[p] = true
+		}
+	}
+	for p := range watched {
 		if err := w.Add(p); err != nil {
 			return err
 		}
@@ -480,9 +500,13 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case _, ok := <-w.Events:
+		case event, ok := <-w.Events:
 			if !ok {
 				return nil
+			}
+			name := filepath.Clean(event.Name)
+			if !files[name] && !watched[name] && !watched[filepath.Dir(name)] {
+				continue
 			}
 			if timer == nil {
 				timer = time.NewTimer(debounce)

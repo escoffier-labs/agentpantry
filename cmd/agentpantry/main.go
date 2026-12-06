@@ -404,8 +404,13 @@ func cmdSource(args []string) error {
 			PassFile: c.KeepassPassFile,
 			Tag:      c.KeepassTagOrDefault(),
 		})
-		if _, statErr := os.Stat(c.KeepassPath); statErr == nil {
-			paths = append(paths, c.KeepassPath) // a vault save triggers a resync
+		// A vault save triggers a resync, including creation after startup.
+		_, statErr := os.Stat(c.KeepassPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			_, statErr = os.Stat(filepath.Dir(c.KeepassPath))
+		}
+		if statErr == nil {
+			paths = append(paths, c.KeepassPath)
 		}
 	}
 
