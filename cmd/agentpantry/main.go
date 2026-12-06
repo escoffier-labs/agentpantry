@@ -477,9 +477,10 @@ func cmdSource(args []string) error {
 	}
 
 	// TCP: reconnect with capped backoff so a sink restart or blip recovers.
+	dialer := net.Dialer{Timeout: 10 * time.Second}
 	if *once {
 		fmt.Printf("source: syncing once from %d store(s), pushing to %s\n", len(paths), c.Peer)
-		conn, derr := net.Dial("tcp", c.Peer)
+		conn, derr := dialer.DialContext(ctx, "tcp", c.Peer)
 		if derr != nil {
 			return derr
 		}
@@ -509,7 +510,7 @@ func cmdSource(args []string) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		conn, derr := net.Dial("tcp", c.Peer)
+		conn, derr := dialer.DialContext(ctx, "tcp", c.Peer)
 		if derr != nil {
 			if !sleepCtx(ctx, source.Backoff(attempt)) {
 				return nil
@@ -543,8 +544,7 @@ func cmdSource(args []string) error {
 		syncer.Out = conn
 		syncer.Reset()
 		attempt = 0
-		werr := syncer.Watch(ctx, paths, 500*time.Millisecond, resync)
-		_ = conn.Close()
+		werr := watchSourceConnection(ctx, conn, syncer, paths, resync)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -554,6 +554,35 @@ func cmdSource(args []string) error {
 		}
 		attempt++
 	}
+}
+
+// watchSourceConnection owns conn after the salt exchange. The sink sends no
+// bytes after the salt, so either a read error or a byte ends the session.
+func watchSourceConnection(ctx context.Context, conn net.Conn, syncer *source.Syncer, paths []string, resync time.Duration) error {
+	session, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stopClose := context.AfterFunc(session, func() { _ = conn.Close() })
+	defer stopClose()
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		var unexpected [1]byte
+		_, err := io.ReadFull(conn, unexpected[:])
+		if err == nil {
+			err = errors.New("unexpected data from sink")
+		}
+		cancel(err)
+	}()
+
+	err := syncer.Watch(session, paths, 500*time.Millisecond, resync)
+	cause := context.Cause(session)
+	_ = conn.Close()
+	<-readDone
+	if cause != nil {
+		return cause
+	}
+	return err
 }
 
 // warnNearExpiry writes one advisory line per cookie expiring within the window
