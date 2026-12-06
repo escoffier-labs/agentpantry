@@ -85,7 +85,8 @@ func validDomainEntry(entry string) bool {
 		}
 		for i := 0; i < len(label); i++ {
 			c := label[i]
-			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			allowed := c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_'
+			if !allowed {
 				return false
 			}
 		}
@@ -111,7 +112,8 @@ func isIPv4Number(label string) bool {
 	}
 	for i := 0; i < len(digits); i++ {
 		c := digits[i]
-		if !(c >= '0' && c <= '9' || isHex && c >= 'a' && c <= 'f') {
+		digit := c >= '0' && c <= '9' || isHex && c >= 'a' && c <= 'f'
+		if !digit {
 			return false
 		}
 	}
