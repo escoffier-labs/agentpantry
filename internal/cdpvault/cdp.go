@@ -70,7 +70,7 @@ type cdpTarget struct {
 
 // maxCDPJSONResponseBytes caps GET /json and /json/list target-list bodies so
 // a hostile or buggy debugger port cannot force unbounded allocation during
-// target polling and target creation. Other CDP JSON readers are unchanged.
+// target discovery, polling, and creation.
 const maxCDPJSONResponseBytes = 1024 * 1024
 
 const (
@@ -477,7 +477,7 @@ func (c *CDP) wsURL(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.cdpHTTPClient().Do(req)
 	if err != nil {
 		return "", err
 	}
@@ -486,7 +486,7 @@ func (c *CDP) wsURL(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("CDP /json returned %d", resp.StatusCode)
 	}
 	var targets []cdpTarget
-	if err := json.NewDecoder(resp.Body).Decode(&targets); err != nil {
+	if err := decodeLimitedJSON(resp.Body, &targets); err != nil {
 		return "", err
 	}
 	for _, t := range targets {
@@ -661,7 +661,7 @@ func (c *CDP) pageWSURLs(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := c.cdpHTTPClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -670,7 +670,7 @@ func (c *CDP) pageWSURLs(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("CDP /json returned %d", resp.StatusCode)
 	}
 	var targets []cdpTarget
-	if err := json.NewDecoder(resp.Body).Decode(&targets); err != nil {
+	if err := decodeLimitedJSON(resp.Body, &targets); err != nil {
 		return nil, err
 	}
 	var out []string
