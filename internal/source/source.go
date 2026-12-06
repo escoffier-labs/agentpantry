@@ -479,6 +479,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	return cookieErr
 }
 
+// missingDirResync is the resync interval Watch falls back to when a watched
+// directory does not exist and no interval was configured.
+const missingDirResync = 60 * time.Second
+
 // watchKey is the form a watched path is compared in. Windows paths are
 // case-insensitive, and fsnotify reports the on-disk spelling there, which
 // can differ from the configured one.
@@ -533,6 +537,7 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 	defer w.Close()
 	watched := make(map[string]bool) // true for a whole directory or a direct watch
 	files := make(map[string]bool)
+	addAs := make(map[string]string) // watch key -> the spelling to hand to the watcher
 	addFile := func(p string) {
 		// A directory watch survives atomic replacement of the file and
 		// sees updates to the SQLite journal and WAL.
@@ -541,6 +546,7 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 		dir := watchKey(filepath.Dir(p))
 		if _, exists := watched[dir]; !exists {
 			watched[dir] = false
+			addAs[dir] = filepath.Dir(p)
 		}
 	}
 	for _, p := range paths {
@@ -557,15 +563,19 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 			return err
 		} else {
 			watched[watchKey(p)] = true
+			addAs[watchKey(p)] = p
 		}
 	}
-	for p := range watched {
+	for _, p := range addAs {
 		if err := w.Add(p); err != nil {
-			// A profile directory that does not exist yet must not stop the
-			// sources that do: skip it, and let the periodic resync pick the
-			// store up once it appears.
+			// A directory that does not exist yet must not end Watch before
+			// the first sync. Nothing can announce its creation, so poll: turn
+			// the periodic resync on if the operator left it off.
 			if errors.Is(err, os.ErrNotExist) {
-				fmt.Fprintf(os.Stderr, "agentpantry: not watching %q: directory does not exist; relying on the periodic resync\n", p)
+				if resync <= 0 {
+					resync = missingDirResync
+				}
+				fmt.Fprintf(os.Stderr, "agentpantry: not watching %q: directory does not exist; re-reading every %s until it does\n", p, resync)
 				continue
 			}
 			return err
