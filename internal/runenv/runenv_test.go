@@ -134,6 +134,21 @@ func TestPlanRejectsReservedEnvNames(t *testing.T) {
 	}
 }
 
+func TestPlanRejectsExecutionRedirectEnvNames(t *testing.T) {
+	for _, name := range []string{"git_ssh", "git_ssh_command", "git_askpass", "ssh_askpass", "node_path", "node_extra_ca_certs", "ssl_cert_file", "ssl_cert_dir", "pythonuserbase", "home", "https_proxy", "HTTPS_PROXY"} {
+		_, err := Plan([]secret.Secret{{Name: name, Value: "x"}}, policy.Names{}, nil, nil)
+		if err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Errorf("%s must be reserved, got %v", name, err)
+		}
+	}
+	for _, mapping := range []string{"GIT_ASKPASS", "NODE_PATH", "HTTP_PROXY"} {
+		_, err := Plan([]secret.Secret{{Name: "selected", Value: "x"}}, policy.Names{}, nil, map[string]string{"selected": mapping})
+		if err == nil || !strings.Contains(err.Error(), "reserved") {
+			t.Errorf("mapping to %s must be reserved, got %v", mapping, err)
+		}
+	}
+}
+
 func TestPlanRejectsReservedEnvPrefixes(t *testing.T) {
 	for _, name := range []string{"ld_audit_extra", "dyld_custom", "bash_func_foo", "git_config_count"} {
 		_, err := Plan([]secret.Secret{{Name: name, Value: "/tmp/payload"}}, policy.Names{}, nil, nil)

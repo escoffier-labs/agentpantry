@@ -191,9 +191,19 @@ var reservedEnvNames = []string{
 	"DYLD_FRAMEWORK_PATH",
 	"DYLD_FALLBACK_LIBRARY_PATH",
 	"NODE_OPTIONS",
+	"NODE_PATH",
+	"NODE_EXTRA_CA_CERTS",
 	"PYTHONPATH",
 	"PYTHONHOME",
 	"PYTHONSTARTUP",
+	"PYTHONUSERBASE",
+	"HOME",
+	"GIT_SSH",
+	"GIT_SSH_COMMAND",
+	"GIT_ASKPASS",
+	"SSH_ASKPASS",
+	"SSL_CERT_FILE",
+	"SSL_CERT_DIR",
 	"PERL5LIB",
 	"PERL5OPT",
 	"RUBYLIB",
@@ -207,8 +217,10 @@ var reservedEnvNames = []string{
 	"SHELLOPTS",
 	"GCONV_PATH",
 	"IFS",
-	"GIT_SSH_COMMAND",
 	"GIT_EXEC_PATH",
+	"GIT_PROXY_COMMAND",
+	"CURL_CA_BUNDLE",
+	"REQUESTS_CA_BUNDLE",
 }
 
 // reservedEnvPrefixes catch loader families that an exact list cannot stay
@@ -220,9 +232,16 @@ var reservedEnvPrefixes = []string{
 	"GIT_CONFIG_",
 }
 
+// reservedEnvSuffixes catch the proxy family (HTTP_PROXY, HTTPS_PROXY,
+// ALL_PROXY, NO_PROXY and tool-specific variants), which redirects where a
+// child sends its traffic.
+var reservedEnvSuffixes = []string{
+	"_PROXY",
+}
+
 // ReservedEnvName reports whether envVar is a loader or interpreter variable
 // that run refuses to inject, compared case-insensitively. Exact names and
-// the LD_ / DYLD_ / BASH_FUNC_ / GIT_CONFIG_ prefixes are reserved.
+// the LD_ / DYLD_ / BASH_FUNC_ / GIT_CONFIG_ prefixes and _PROXY suffix are reserved.
 func ReservedEnvName(envVar string) bool {
 	for _, r := range reservedEnvNames {
 		if strings.EqualFold(envVar, r) {
@@ -232,6 +251,11 @@ func ReservedEnvName(envVar string) bool {
 	upper := strings.ToUpper(envVar)
 	for _, p := range reservedEnvPrefixes {
 		if strings.HasPrefix(upper, p) {
+			return true
+		}
+	}
+	for _, s := range reservedEnvSuffixes {
+		if strings.HasSuffix(upper, s) {
 			return true
 		}
 	}

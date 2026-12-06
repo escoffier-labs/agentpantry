@@ -10,12 +10,12 @@ import (
 )
 
 func armSignals() (func(), <-chan os.Signal) {
-	ch := make(chan os.Signal, 2)
-	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM)
+	ch := make(chan os.Signal, 4)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT)
 	return func() { signal.Stop(ch) }, ch
 }
 
-// waitCmd waits for cmd (already started) and forwards SIGINT/SIGTERM so a
+// waitCmd waits for cmd (already started) and forwards termination signals so a
 // signal to the wrapper does not leave a secret-bearing child running.
 // sigs must already be armed via armSignals before cmd.Start.
 func waitCmd(cmd *exec.Cmd, sigs <-chan os.Signal) (int, error) {

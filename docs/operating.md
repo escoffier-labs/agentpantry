@@ -104,15 +104,21 @@ already-synced files under the sink config's `secrets_dir`, applies the same
 deny-wins `[secret_names]` policy, overlays the permitted values onto the
 parent environment, and runs `<command>`. Values are never written to a
 staging file. Names that sanitize to loader or interpreter variables such as
-`PATH` or `LD_PRELOAD` are refused. `-secret NAME` (repeatable) injects only
+`PATH` or `LD_PRELOAD` are refused, and so are `HOME`, any name ending in
+`_PROXY`, the git and SSH helper variables (`GIT_SSH`, `GIT_ASKPASS`,
+`GIT_PROXY_COMMAND`, `SSH_ASKPASS`) and the CA bundle variables
+(`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`), because each one
+changes what the child runs or whom it trusts. A refused name stops the whole
+run. To inject such a secret under another variable, remap it with `-env`,
+for example `-env https_proxy=UPSTREAM_PROXY_URL`. `-secret NAME` (repeatable) injects only
 those names, `-env NAME=ENVVAR` remaps a secret to a specific variable
 (default: uppercase sanitized name), and `-dry-run` prints the env var names
 that would be set without executing anything. Secret values are never logged. Prefer `run` when
 the consumer can take environment variables. Keep the `secrets` surface for
 tools that must read files. A local process that can inspect the child
 (`/proc/<pid>/environ`, ptrace, or the Windows equivalent) can still see the
-injected values while it runs. On Unix the wrapper forwards SIGINT and
-SIGTERM to the child. On Windows signals are not forwarded.
+injected values while it runs. On Unix the wrapper forwards SIGINT, SIGTERM,
+SIGHUP and SIGQUIT to the child. On Windows signals are not forwarded.
 
     agentpantry run --config ./sink.toml -- your-agent --flag
     agentpantry run -secret gh_token -env gh_token=GH_TOKEN -- gh auth status

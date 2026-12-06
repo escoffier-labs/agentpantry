@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/escoffier-labs/agentpantry/internal/browser"
 	"github.com/escoffier-labs/agentpantry/internal/cdpvault"
@@ -834,6 +835,11 @@ func cmdSink(args []string) error {
 }
 
 func cmdInstallService(args []string) error {
+	fs := flag.NewFlagSet("install-service", flag.ExitOnError)
+	configPathFlag := fs.String("config", filepath.Join(config.Dir(), "config.toml"), "config path")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
 	c, err := loadConfig(args)
 	if err != nil {
 		return err
@@ -841,21 +847,39 @@ func cmdInstallService(args []string) error {
 	if c.Role != "source" && c.Role != "sink" {
 		return fmt.Errorf("role must be source or sink")
 	}
+	cfgPath, err := filepath.Abs(*configPathFlag)
+	if err != nil {
+		return err
+	}
+	defaultCfgPath, err := filepath.Abs(filepath.Join(config.Dir(), "config.toml"))
+	if err != nil {
+		return err
+	}
+	unitName := service.UnitFileNameForConfig(c.Role, cfgPath, defaultCfgPath)
 	if runtime.GOOS == "windows" {
 		bin, err := os.Executable()
 		if err != nil {
 			return err
 		}
-		cfgPath := filepath.Join(config.Dir(), "config.toml")
+		if taskName := service.WindowsTaskNameForConfig(c.Role, cfgPath, defaultCfgPath); taskName != service.WindowsTaskName(c.Role) {
+			// The old name is still the right one for the default profile, so
+			// this only says how to check; it never prints a delete command.
+			fmt.Fprintf(os.Stderr, "note: this profile now registers as task %q. An earlier version may have registered it as %q. Check that task's action with:\n  schtasks /query /tn %q /v /fo list\nand delete it only if the action uses --config %s\n",
+				taskName, service.WindowsTaskName(c.Role), service.WindowsTaskName(c.Role), cfgPath)
+		}
 		fmt.Println("Register a Scheduled Task by running:")
-		fmt.Println(service.WindowsTaskCommand(c.Role, bin, cfgPath))
+		fmt.Println(service.WindowsTaskCommand(service.WindowsTaskNameForConfig(c.Role, cfgPath, defaultCfgPath), c.Role, bin, cfgPath))
 		return nil
 	}
 	bin, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	cfgPath := filepath.Join(config.Dir(), "config.toml")
+	// The unit file is UTF-8 text. A path that is not would be written with
+	// replacement characters and point somewhere else.
+	if !utf8.ValidString(bin) || !utf8.ValidString(cfgPath) {
+		return fmt.Errorf("install-service: the binary and config paths must be valid UTF-8")
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -864,13 +888,41 @@ func cmdInstallService(args []string) error {
 	if err := os.MkdirAll(unitDir, 0o700); err != nil { // #nosec G703 -- unitDir is fixed under the current user's home directory.
 		return err
 	}
-	unitPath := filepath.Join(unitDir, service.UnitFileName(c.Role))
-	if err := os.WriteFile(unitPath, []byte(service.SystemdUnit(c.Role, bin, cfgPath)), 0o600); err != nil { // #nosec G703 -- role is validated and UnitFileName returns a fixed basename.
+	unitPath := filepath.Join(unitDir, unitName)
+	if err := os.WriteFile(unitPath, []byte(service.SystemdUnit(c.Role, bin, cfgPath)), 0o600); err != nil { // #nosec G703 -- role is validated, and the unit name is built only from [A-Za-z0-9_-] plus a hex hash, so it has no path separator.
 		return err
 	}
 	fmt.Printf("wrote %s\nenable with:\n  systemctl --user daemon-reload\n  systemctl --user enable --now %s\n",
-		unitPath, service.UnitFileName(c.Role))
+		unitPath, unitName)
+	// Earlier versions wrote every profile to the role's default unit name. If
+	// that unit still runs this config, enabling the new one would start a
+	// second daemon on it.
+	if legacy := service.UnitFileName(c.Role); legacy != unitName {
+		if old, rerr := os.ReadFile(filepath.Join(unitDir, legacy)); rerr == nil && legacyUnitRunsConfig(string(old), cfgPath) { // #nosec G304 G703 -- fixed unit name under the user's systemd directory.
+			fmt.Fprintf(os.Stderr, "warning: %s already runs this config under its old name. Stop it first, or two daemons will share the config:\n  systemctl --user disable --now %s\n  rm %s\n",
+				legacy, legacy, shellQuote(filepath.Join(unitDir, legacy)))
+		}
+	}
 	return nil
+}
+
+// legacyUnitRunsConfig reports whether a unit written by an earlier version
+// starts the daemon on cfgPath. Those versions wrote the ExecStart line
+// unquoted and ended it with "--config <path>", so the path is compared as the
+// whole tail of that line: a config that merely shares a prefix is not a match.
+func legacyUnitRunsConfig(unit, cfgPath string) bool {
+	for _, line := range strings.Split(unit, "\n") {
+		line = strings.TrimRight(line, " \t\r")
+		if strings.HasPrefix(line, "ExecStart=") && strings.HasSuffix(line, " --config "+cfgPath) {
+			return true
+		}
+	}
+	return false
+}
+
+// shellQuote single-quotes s for a POSIX shell command that a person will paste.
+func shellQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func cmdDoctor(args []string) error {
