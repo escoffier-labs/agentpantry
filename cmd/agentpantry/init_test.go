@@ -91,7 +91,7 @@ func TestDoctorWarnsOnUnknownConfigKeys(t *testing.T) {
 	if code, _, stderr := runCmd(t, bin, "keygen", "--out", key); code != 0 {
 		t.Fatalf("keygen failed: %s", stderr)
 	}
-	body := "role = \"sink\"\npeer = \"127.0.0.1:8787\"\nkey_path = " + tomlQuote(key) + "\nsurfaces = [\"sidecar\"]\n\n[domains]\nsecrets_dir = \"/tmp/misplaced\"\n"
+	body := "role = \"sink\"\npeer = \"127.0.0.1:8787\"\nkey_path = " + tomlQuote(key) + "\nsurfaces = [\"sidecar\"]\nsecret_dir = \"/tmp/misspelled\"\n"
 	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -99,8 +99,31 @@ func TestDoctorWarnsOnUnknownConfigKeys(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("warnings must not fail doctor, exit %d: %s", code, stderr)
 	}
-	if !strings.Contains(stdout, "WARN") || !strings.Contains(stdout, "domains.secrets_dir") {
+	if !strings.Contains(stdout, "WARN") || !strings.Contains(stdout, "secret_dir") {
 		t.Fatalf("doctor must WARN naming the unknown key, got:\n%s", stdout)
+	}
+}
+
+// An unknown key inside a policy section is a load error, not a warning: a
+// misspelled deny list would otherwise leave the policy silently empty.
+func TestDoctorFailsOnUnknownPolicyKey(t *testing.T) {
+	bin := buildBin(t)
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "config.toml")
+	key := filepath.Join(dir, "psk.key")
+	if code, _, stderr := runCmd(t, bin, "keygen", "--out", key); code != 0 {
+		t.Fatalf("keygen failed: %s", stderr)
+	}
+	body := "role = \"sink\"\npeer = \"127.0.0.1:8787\"\nkey_path = " + tomlQuote(key) + "\nsurfaces = [\"sidecar\"]\n\n[domains]\ndenny = [\"bank.example\"]\n"
+	if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, _, stderr := runCmd(t, bin, "doctor", "--config", cfg)
+	if code == 0 {
+		t.Fatal("an unknown [domains] key must fail doctor")
+	}
+	if !strings.Contains(stderr, "domains.denny") {
+		t.Fatalf("the error must name the unknown key, got %q", stderr)
 	}
 }
 

@@ -234,7 +234,6 @@ alow_typo = ["github.com"]
 
 [domains]
 allow = ["github.com"]
-secrets_dir = "/tmp/misplaced"
 `
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -247,8 +246,54 @@ secrets_dir = "/tmp/misplaced"
 	for _, k := range unknown {
 		found[k] = true
 	}
-	if len(unknown) != 2 || !found["alow_typo"] || !found["domains.secrets_dir"] {
-		t.Fatalf("unknown keys must name the typo and the misplaced key, got %v", unknown)
+	if len(unknown) != 1 || !found["alow_typo"] {
+		t.Fatalf("only non-policy unknown keys may be reported for review, got %v", unknown)
+	}
+}
+
+func TestLoadCheckedRejectsUnknownPolicyKeysAndSectionCase(t *testing.T) {
+	for _, body := range []string{
+		"[domains]\nallow = []\ndenny = [\"bank.com\"]\n",
+		"[secret_names]\nallow = []\ndenny = [\"aws\"]\n",
+		"[Domains]\nallow = []\n",
+		"[SECRET_NAMES]\nallow = []\n",
+	} {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := LoadChecked(path); err == nil {
+			t.Errorf("LoadChecked(%q) must reject policy typo", body)
+		}
+	}
+}
+
+func TestLoadCheckedValidatesPolicyEntries(t *testing.T) {
+	for _, body := range []string{
+		"[domains]\ndeny = [\"GitHub.com\"]\n",
+		"[secret_names]\ndeny = [\"\"]\n",
+	} {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := LoadChecked(path); err == nil {
+			t.Errorf("LoadChecked(%q) must reject malformed policy entry", body)
+		}
+	}
+}
+
+func TestLoadCheckedExamples(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("..", "..", "examples", "*.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			if _, unknown, err := LoadChecked(path); err != nil || len(unknown) != 0 {
+				t.Fatalf("LoadChecked() error = %v, unknown = %v", err, unknown)
+			}
+		})
 	}
 }
 
@@ -381,5 +426,67 @@ func TestKeepassTagOrDefault(t *testing.T) {
 	c.KeepassTag = "prod"
 	if got := c.KeepassTagOrDefault(); got != "prod" {
 		t.Fatalf("explicit tag must win, got %q", got)
+	}
+}
+
+// A policy that is misspelled anywhere, not just inside the exact section, must
+// fail the load: each of these used to load with a warning and an empty deny.
+func TestLoadCheckedRejectsMisspelledOrMisplacedPolicy(t *testing.T) {
+	for name, body := range map[string]string{
+		"section missing s":      "[domain]\ndeny = [\"bank.com\"]\n",
+		"section transposed":     "[domians]\ndeny = [\"bank.com\"]\n",
+		"section extra char":     "[domains2]\ndenny = [\"bank.com\"]\n",
+		"hyphenated section":     "[secret-names]\ndeny = [\"aws\"]\n",
+		"singular section":       "[secret_name]\ndeny = [\"aws\"]\n",
+		"joined section":         "[secretnames]\ndeny = [\"aws\"]\n",
+		"plural section":         "[secrets_names]\ndeny = [\"aws\"]\n",
+		"top-level deny":         "deny = [\"bank.com\"]\n\n[domains]\nallow = [\"com\"]\n",
+		"top-level allow":        "ALLOW = [\"bank.com\"]\n",
+		"dotted misspelled":      "domain.deny = [\"bank.com\"]\n\n[domains]\nallow = [\"com\"]\n",
+		"quoted dotted key":      "\"domains.deny\" = [\"bank.com\"]\n",
+		"deny in unknown table":  "[policy]\ndeny = [\"bank.com\"]\n",
+		"case variant deny":      "[domains]\nallow = [\"github.com\"]\nDENY = [\"evil.com\"]\n",
+		"duplicate deny by case": "[domains]\nallow = [\"github.com\"]\ndeny = [\"bank.com\"]\nDENY = [\"evil.com\"]\n",
+		"case variant allow":     "[secret_names]\nAllow = [\"aws\"]\n",
+		"deny_domains":           "deny_domains = [\"bank.com\"]\n\n[domains]\nallow = [\"com\"]\n",
+		"domains_deny":           "domains_deny = [\"bank.com\"]\n",
+		"blocked_domains":        "blocked_domains = [\"bank.com\"]\n",
+		"deny list in table":     "[policy]\ndeny_domains = [\"bank.com\"]\n",
+		"block in table":         "[cookies]\nblock = [\"bank.com\"]\n",
+		"hyphenated allow list":  "secret-allow-list = [\"aws\"]\n",
+		"quoted tailnet deny":    "\"tailnet.deny\" = [\"bank.com\"]\n",
+		"deny before section":    "deny.domains = [\"bank.com\"]\n",
+		"deny in the middle":     "foo.deny.bar = [\"bank.com\"]\n",
+		"deny under a table":     "[foo]\ndeny.bar = [\"bank.com\"]\n",
+		"suffix deny":            "secret_names_deny = [\"aws\"]\n",
+		"denylist":               "denylist = [\"bank.com\"]\n\n[domains]\nallow = [\"com\"]\n",
+		"trailing underscore":    "deny_ = [\"bank.com\"]\n",
+		"quoted onepassword key": "\"onepassword.deny\" = [\"aws\"]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config.toml")
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := LoadChecked(path); err == nil {
+				t.Fatalf("LoadChecked(%q) must fail, not warn", body)
+			}
+		})
+	}
+}
+
+// Unknown keys that have nothing to do with policy stay warnings.
+func TestLoadCheckedStillWarnsOnUnrelatedUnknownKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	body := "secret_dir = \"/tmp/x\"\nresync = 5\n\n[extras]\ncolor = \"blue\"\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, unknown, err := LoadChecked(path)
+	if err != nil {
+		t.Fatalf("unrelated unknown keys must not fail the load: %v", err)
+	}
+	if len(unknown) == 0 {
+		t.Fatal("unrelated unknown keys must still be reported")
 	}
 }
