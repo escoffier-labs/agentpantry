@@ -20,7 +20,7 @@ func TestCDPWebsocketReadLimit(t *testing.T) {
 		if err := conn.ReadJSON(&cmd); err != nil {
 			return
 		}
-		payload := []byte(`{"id":1,"result":{"cookies":[]},"padding":"` + strings.Repeat("x", 32<<20) + `"}`)
+		payload := []byte(`{"id":1,"result":{"cookies":[]},"padding":"` + strings.Repeat("x", maxCDPWebsocketMessageBytes) + `"}`)
 		_ = conn.WriteMessage(websocket.TextMessage, payload)
 	})
 	defer server.Close()

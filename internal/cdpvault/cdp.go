@@ -508,7 +508,13 @@ func (c *CDP) wsURL(ctx context.Context) (string, error) {
 	return "", fmt.Errorf("no DevTools target with a websocket URL at %s", c.BaseURL)
 }
 
-const maxCDPWebsocketMessageBytes = 32 << 20
+// maxCDPWebsocketMessageBytes bounds one CDP reply. The largest legitimate one
+// is a page's whole localStorage: Chromium allows about 5 million UTF-16 code
+// units per origin, and a control character costs 7 bytes on the wire once
+// JSON.stringify and the CDP frame have each escaped it, so a full origin can
+// reach about 35 MiB. The item and total caps apply only after the reply is
+// read, so this limit has to admit that worst case.
+const maxCDPWebsocketMessageBytes = 64 << 20
 
 func dialCDPWebsocket(ctx context.Context, ws string) (*websocket.Conn, error) {
 	conn, _, err := websocket.DefaultDialer.DialContext(ctx, ws, nil)
@@ -1340,10 +1346,12 @@ func (c *CDP) ReadStorage(ctx context.Context) ([]webstorage.Item, error) {
 	perOrigin := map[string]int{}
 	total := 0
 	dropped := 0
+	failedPages := 0
 	for _, ws := range urls {
 		capd, err := c.readOnePageStorage(ctx, ws)
 		if err != nil {
-			continue // one bad page does not sink the cycle
+			failedPages++ // one bad page does not sink the cycle
+			continue
 		}
 		for _, kv := range capd.Entries {
 			it := webstorage.Item{Origin: capd.Origin, Key: kv[0], Value: kv[1]}
@@ -1369,6 +1377,11 @@ func (c *CDP) ReadStorage(ctx context.Context) ([]webstorage.Item, error) {
 	}
 	if dropped > 0 {
 		fmt.Fprintf(os.Stderr, "agentpantry: skipped %d localStorage item(s) over size/count caps\n", dropped)
+	}
+	if failedPages > 0 {
+		// Count only: the cause can carry page content. Items from these pages
+		// are absent from this capture.
+		fmt.Fprintf(os.Stderr, "agentpantry: could not read localStorage from %d of %d page(s) this cycle\n", failedPages, len(urls))
 	}
 	out := make([]webstorage.Item, 0, len(order))
 	for _, k := range order {
