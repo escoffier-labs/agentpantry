@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +22,7 @@ var chromeWarnOnce sync.Once
 // ChromeStore re-encrypts cookies with the sink's keyring key and writes them
 // into an existing Chrome-schema Cookies SQLite. Targets a not-running profile.
 type ChromeStore struct {
+	applyMu sync.Mutex // serializes each snapshot with its write transaction
 	db      *sql.DB
 	path    string
 	encrypt func(plaintext string) ([]byte, error)
@@ -165,6 +167,42 @@ func backupCookiesDB(path string) (string, error) {
 	return "", fmt.Errorf("could not create unique backup path for %s", path)
 }
 
+func pruneCookieBackups(path, newBackup string) {
+	const keepOtherBackups = 4 // The snapshot for this Apply always gets one of the five slots.
+	dir := filepath.Dir(path)
+	prefix := filepath.Base(path) + ".bak."
+	newName := filepath.Base(newBackup)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+
+	var backups []os.FileInfo
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == newName || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(dir, name))
+		if err == nil && info.Mode().IsRegular() {
+			backups = append(backups, info)
+		}
+	}
+	sort.Slice(backups, func(i, j int) bool {
+		a, b := backups[i], backups[j]
+		if a.ModTime().Equal(b.ModTime()) {
+			return a.Name() > b.Name()
+		}
+		return a.ModTime().After(b.ModTime())
+	})
+	for _, old := range backups[min(keepOtherBackups, len(backups)):] {
+		candidate := filepath.Join(dir, old.Name())
+		if info, err := os.Lstat(candidate); err == nil && info.Mode().IsRegular() && os.SameFile(old, info) {
+			_ = os.Remove(candidate)
+		}
+	}
+}
+
 // stampTimestamps gives new rows real creation/access/update times. Apply's
 // conflict update omits creation_utc, so existing rows keep their original
 // creation time while access and update advance.
@@ -179,12 +217,16 @@ func (s *ChromeStore) Apply(d cookie.Diff) error {
 	if len(d.Upserts) == 0 && len(d.Deletes) == 0 {
 		return nil
 	}
+	s.applyMu.Lock()
+	defer s.applyMu.Unlock()
 
 	// Offline-profile safety (#39 / #26 alignment): snapshot the Cookies DB
 	// before any mutation. A failed write must leave this backup intact.
-	if _, err := backupCookiesDB(s.path); err != nil {
+	backup, err := backupCookiesDB(s.path)
+	if err != nil {
 		return err
 	}
+	pruneCookieBackups(s.path, backup)
 
 	tx, err := s.db.Begin()
 	if err != nil {

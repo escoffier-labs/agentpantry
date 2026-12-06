@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -429,5 +430,90 @@ func TestChromeStoreFailedWriteLeavesUsableBackup(t *testing.T) {
 	}
 	if string(enc) != "E:keep-me" {
 		t.Fatalf("live DB should keep pre-transaction content after failed write, got %q", enc)
+	}
+}
+
+func TestChromeStorePrunesOldBackups(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Cookies")
+	makeChromeDB(t, path)
+
+	unrelated := []string{filepath.Join(dir, "Cookies.bakery"), filepath.Join(dir, "Other.bak.old")}
+	for _, file := range unrelated {
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		link := filepath.Join(dir, "Cookies.bak.symlink")
+		if err := os.Symlink(unrelated[0], link); err != nil {
+			t.Fatal(err)
+		}
+		unrelated = append(unrelated, link)
+	}
+
+	cs, err := NewChromeStoreEnc(path, func(v string) ([]byte, error) { return []byte("E:" + v), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	row := cookie.Cookie{Host: "example.com", Name: "test", Path: "/"}
+	for i := 1; i <= 8; i++ {
+		row.Value = strconv.Itoa(i)
+		if err := cs.Apply(cookie.Diff{Upserts: []cookie.Cookie{row}}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 7 {
+			// Give the eighth snapshot a distinct mtime on coarse-grained filesystems.
+			older := time.Now().Add(-time.Hour)
+			for _, backup := range listCookieBackups(t, path) {
+				info, err := os.Lstat(backup)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().IsRegular() {
+					if err := os.Chtimes(backup, older, older); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+	}
+
+	var count int
+	var newest os.FileInfo
+	for _, backup := range listCookieBackups(t, path) {
+		info, err := os.Lstat(backup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().IsRegular() {
+			count++
+			if newest == nil || info.ModTime().After(newest.ModTime()) {
+				newest = info
+			}
+		}
+	}
+	if count != 5 {
+		t.Fatalf("after eight writes, got %d regular backups, want 5", count)
+	}
+	for _, file := range unrelated {
+		if _, err := os.Lstat(file); err != nil {
+			t.Fatalf("unrelated entry must survive pruning: %v", err)
+		}
+	}
+
+	db, err := sql.Open("sqlite", filepath.Join(dir, newest.Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var hasPreviousValue bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM cookies WHERE encrypted_value=?)`, []byte("E:7")).Scan(&hasPreviousValue); err != nil {
+		t.Fatal(err)
+	}
+	if !hasPreviousValue {
+		t.Fatal("newest backup is missing the state before the eighth write")
 	}
 }
