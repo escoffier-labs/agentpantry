@@ -5,9 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
+
+// handlerDrainTimeout bounds how long shutdown waits for in-flight handlers
+// after closing their connections. A handler in the middle of applying a
+// payload finishes that apply before it sees the closed connection, so the
+// bound has to cover one full apply. The caller closes the surfaces once
+// ServeListener returns.
+const handlerDrainTimeout = 30 * time.Second
+
+// acceptBackoffMax caps the retry delay after a failed Accept.
+const acceptBackoffMax = time.Second
 
 // ServeListener gates accepted connections before invoking any protocol handler.
 // The authorization lookup limiter is independent of this connection bound.
@@ -43,10 +54,12 @@ func ServeListener(ctx context.Context, ln net.Listener, limit int, authorize fu
 		go func() { handlers.Wait(); close(done) }()
 		select {
 		case <-done:
-		case <-time.After(5 * time.Second):
+		case <-time.After(handlerDrainTimeout):
+			fmt.Fprintf(os.Stderr, "agentpantry: sink: handlers still running %s after shutdown; an apply may be cut short\n", handlerDrainTimeout)
 		}
 	}
 	backoff := 5 * time.Millisecond
+	acceptWarned := false
 	for {
 		select {
 		case slots <- struct{}{}:
@@ -78,15 +91,22 @@ func ServeListener(ctx context.Context, ln net.Listener, limit int, authorize fu
 				shutdown()
 				return nil
 			}
-			if backoff < time.Second {
+			if backoff < acceptBackoffMax {
 				backoff *= 2
-				if backoff > time.Second {
-					backoff = time.Second
+				if backoff > acceptBackoffMax {
+					backoff = acceptBackoffMax
 				}
+			}
+			// One line per failure streak, once it has outlasted the short
+			// retries, so a listener that stays broken is visible in the log.
+			if backoff == acceptBackoffMax && !acceptWarned {
+				acceptWarned = true
+				fmt.Fprintf(os.Stderr, "agentpantry: sink: accept keeps failing, retrying every %s: %v\n", acceptBackoffMax, err)
 			}
 			continue
 		}
 		backoff = 5 * time.Millisecond
+		acceptWarned = false
 		mu.Lock()
 		connections[conn] = struct{}{}
 		handlers.Add(1)
