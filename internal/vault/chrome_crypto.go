@@ -23,7 +23,15 @@ func pkcs7Unpad(b []byte) ([]byte, error) {
 	if pad == 0 || pad > 16 || pad > len(b) {
 		return nil, errors.New("invalid pkcs7 padding")
 	}
-	return b[:len(b)-pad], nil
+	end := len(b) - pad
+	var mismatch byte
+	for _, paddingByte := range b[end:] {
+		mismatch |= paddingByte ^ byte(pad)
+	}
+	if mismatch != 0 {
+		return nil, errors.New("invalid pkcs7 padding")
+	}
+	return b[:end], nil
 }
 
 // DecryptValue decrypts a Chromium Linux encrypted_value. v10 uses the fixed

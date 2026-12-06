@@ -54,6 +54,14 @@ func TestDecryptValuePlaintextPassthrough(t *testing.T) {
 	}
 }
 
+func TestPKCS7UnpadRejectsInvalidPaddingByte(t *testing.T) {
+	padded := bytes.Repeat([]byte{3}, 16)
+	padded[len(padded)-3] = 2
+	if _, err := pkcs7Unpad(padded); err == nil {
+		t.Fatal("accepted malformed PKCS#7 padding")
+	}
+}
+
 func TestEncryptValueRoundTripsWithDecrypt(t *testing.T) {
 	enc, err := EncryptValue("session-token-xyz", "keyring-pass")
 	if err != nil {
