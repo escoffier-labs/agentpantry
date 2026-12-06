@@ -1346,19 +1346,25 @@ func (c *CDP) ReadStorage(ctx context.Context) ([]webstorage.Item, error) {
 			continue // one bad page does not sink the cycle
 		}
 		for _, kv := range capd.Entries {
-			k, v := kv[0], kv[1]
-			if len(v) > maxItemValueBytes || perOrigin[capd.Origin] >= maxItemsPerOrigin || total+len(k)+len(v) > maxStorageBytes {
+			it := webstorage.Item{Origin: capd.Origin, Key: kv[0], Value: kv[1]}
+			key := webstorage.Key(it)
+			previous, exists := seen[key]
+			sizeDelta := len(it.Key) + len(it.Value)
+			if exists {
+				sizeDelta = len(it.Value) - len(previous.Value)
+			}
+			if len(it.Value) > maxItemValueBytes ||
+				(!exists && perOrigin[it.Origin] >= maxItemsPerOrigin) ||
+				total+sizeDelta > maxStorageBytes {
 				dropped++
 				continue
 			}
-			it := webstorage.Item{Origin: capd.Origin, Key: k, Value: v}
-			key := webstorage.Key(it)
-			if _, ok := seen[key]; !ok {
+			if !exists {
 				order = append(order, key)
+				perOrigin[it.Origin]++
 			}
 			seen[key] = it
-			perOrigin[capd.Origin]++
-			total += len(k) + len(v)
+			total += sizeDelta
 		}
 	}
 	if dropped > 0 {
