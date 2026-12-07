@@ -685,8 +685,8 @@ const (
 	maxStorageBytes   = 8 * 1024 * 1024
 )
 
-// pageWSURLs returns every loopback page-target websocket URL, so localStorage
-// can be read from each open tab. Cookie reads only need one target (cookies are
+// pageWSURLs returns one entry per page target. An empty URL marks a page whose
+// storage cannot be observed. Cookie reads only need one target (cookies are
 // browser-wide), but localStorage is per-origin, one execution context per page.
 func (c *CDP) pageWSURLs(ctx context.Context) ([]string, error) {
 	if err := ValidateLoopbackURL(c.BaseURL, "http", "https"); err != nil {
@@ -710,11 +710,13 @@ func (c *CDP) pageWSURLs(ctx context.Context) ([]string, error) {
 	}
 	var out []string
 	for _, t := range targets {
-		if t.WebSocketDebuggerURL == "" || (t.Type != "page" && t.Type != "") {
+		if t.Type != "page" && t.Type != "" {
 			continue
 		}
-		if err := ValidateLoopbackURL(t.WebSocketDebuggerURL, "ws", "wss"); err != nil {
-			return nil, fmt.Errorf("invalid CDP websocket URL: %w", err)
+		if t.WebSocketDebuggerURL != "" {
+			if err := ValidateLoopbackURL(t.WebSocketDebuggerURL, "ws", "wss"); err != nil {
+				return nil, fmt.Errorf("invalid CDP websocket URL: %w", err)
+			}
 		}
 		out = append(out, t.WebSocketDebuggerURL)
 	}
@@ -725,12 +727,12 @@ func (c *CDP) pageWSURLs(ctx context.Context) ([]string, error) {
 // and its localStorage entries as [key, value] pairs.
 type lsCapture struct {
 	Origin  string      `json:"o"`
-	Entries [][2]string `json:"e"`
+	Entries [][]*string `json:"e"`
 }
 
 // readOnePageStorage evaluates localStorage in one page's top document. The
-// try/catch keeps an opaque or storage-denied origin from failing the capture.
-const lsExpr = `(function(){try{return JSON.stringify({o:location.origin,e:Object.entries(window.localStorage)})}catch(e){return JSON.stringify({o:location.origin,e:[]})}})()`
+// try/catch reports denied access without claiming that the store is empty.
+const lsExpr = `(function(){try{return JSON.stringify({o:location.origin,e:Object.entries(window.localStorage)})}catch(e){return JSON.stringify({o:location.origin})}})()`
 
 func (c *CDP) readOnePageStorage(ctx context.Context, ws string) (lsCapture, error) {
 	conn, err := dialCDPWebsocket(ctx, ws)
@@ -776,12 +778,14 @@ func (c *CDP) readOnePageStorage(ctx context.Context, ws string) (lsCapture, err
 			return lsCapture{}, fmt.Errorf("CDP Runtime.evaluate failed (code %d); message withheld", msg.Error.Code)
 		}
 		if len(msg.Result.ExceptionDetails) > 0 {
-			// A page threw (e.g. storage disabled); treat as empty, not fatal.
-			return lsCapture{Origin: ""}, nil
+			return lsCapture{}, fmt.Errorf("CDP localStorage evaluation threw; details withheld")
 		}
 		var cap lsCapture
 		if err := json.Unmarshal([]byte(msg.Result.Result.Value), &cap); err != nil {
-			return lsCapture{}, err
+			return lsCapture{}, fmt.Errorf("invalid CDP localStorage capture; details withheld")
+		}
+		if cap.Origin == "" {
+			return lsCapture{}, fmt.Errorf("CDP localStorage capture has no origin")
 		}
 		return cap, nil
 	}
@@ -1337,10 +1341,20 @@ func (c *CDP) seedFrameUntil(ctx context.Context, ws, origin string, pairs [][2]
 // page is skipped rather than failing the whole capture. Values are never
 // logged. Size caps bound a pathological store; skipped items are counted.
 func (c *CDP) ReadStorage(ctx context.Context) ([]webstorage.Item, error) {
+	items, _, err := c.ReadStorageWithCoverage(ctx)
+	return items, err
+}
+
+// ReadStorageWithCoverage also returns origins whose localStorage was read
+// successfully without omissions. Failed pages with unknown origins prevent
+// the capture from establishing that any origin is complete.
+func (c *CDP) ReadStorageWithCoverage(ctx context.Context) ([]webstorage.Item, map[string]struct{}, error) {
 	urls, err := c.pageWSURLs(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
+	complete := make(map[string]struct{})
+	incomplete := make(map[string]struct{})
 	seen := map[string]webstorage.Item{}
 	var order []string
 	perOrigin := map[string]int{}
@@ -1348,13 +1362,28 @@ func (c *CDP) ReadStorage(ctx context.Context) ([]webstorage.Item, error) {
 	dropped := 0
 	failedPages := 0
 	for _, ws := range urls {
+		if ws == "" {
+			failedPages++
+			continue
+		}
 		capd, err := c.readOnePageStorage(ctx, ws)
 		if err != nil {
 			failedPages++ // one bad page does not sink the cycle
 			continue
 		}
+		if _, ok := webstorage.OriginHost(capd.Origin); ok {
+			if capd.Entries == nil {
+				incomplete[capd.Origin] = struct{}{}
+			} else {
+				complete[capd.Origin] = struct{}{}
+			}
+		}
 		for _, kv := range capd.Entries {
-			it := webstorage.Item{Origin: capd.Origin, Key: kv[0], Value: kv[1]}
+			if len(kv) != 2 || kv[0] == nil || kv[1] == nil {
+				incomplete[capd.Origin] = struct{}{}
+				continue
+			}
+			it := webstorage.Item{Origin: capd.Origin, Key: *kv[0], Value: *kv[1]}
 			key := webstorage.Key(it)
 			previous, exists := seen[key]
 			sizeDelta := len(it.Key) + len(it.Value)
@@ -1365,6 +1394,7 @@ func (c *CDP) ReadStorage(ctx context.Context) ([]webstorage.Item, error) {
 				(!exists && perOrigin[it.Origin] >= maxItemsPerOrigin) ||
 				total+sizeDelta > maxStorageBytes {
 				dropped++
+				incomplete[it.Origin] = struct{}{}
 				continue
 			}
 			if !exists {
@@ -1382,12 +1412,16 @@ func (c *CDP) ReadStorage(ctx context.Context) ([]webstorage.Item, error) {
 		// Count only: the cause can carry page content. Items from these pages
 		// are absent from this capture.
 		fmt.Fprintf(os.Stderr, "agentpantry: could not read localStorage from %d of %d page(s) this cycle\n", failedPages, len(urls))
+		clear(complete)
+	}
+	for origin := range incomplete {
+		delete(complete, origin)
 	}
 	out := make([]webstorage.Item, 0, len(order))
 	for _, k := range order {
 		out = append(out, seen[k])
 	}
-	return out, nil
+	return out, complete, nil
 }
 
 func (c *CDP) ReadCookies(ctx context.Context) ([]cookie.Cookie, error) {
@@ -1440,8 +1474,14 @@ func (c *CDP) ReadCookies(ctx context.Context) ([]cookie.Cookie, error) {
 			// Withhold the browser's message to keep cookie material out of logs.
 			return nil, fmt.Errorf("CDP rejected the cookie read (code %d); message withheld to avoid logging cookie values", msg.Error.Code)
 		}
+		if msg.Result.Cookies == nil {
+			return nil, fmt.Errorf("CDP cookie read returned no inventory")
+		}
 		out := make([]cookie.Cookie, 0, len(msg.Result.Cookies))
 		for _, cc := range msg.Result.Cookies {
+			if cc.Domain == "" || cc.Path == "" {
+				return nil, fmt.Errorf("CDP cookie inventory contains a row without a domain or path")
+			}
 			var exp int64
 			if cc.Expires > 0 {
 				exp = cookie.ExpiresFromUnix(int64(cc.Expires))

@@ -134,7 +134,7 @@ Source: `internal/policy/names.go`
 
 ### Send only the difference
 
-The source diffs each snapshot against the last one it sent, so only changes move. If a secrets or `localStorage` source cannot be read in a cycle, the sink keeps what it has instead of receiving deletes. A reconnect resends full state.
+The source diffs each snapshot against the last one it sent, so only changes move. An unreadable cookie row keeps its last synced value. Missing `localStorage` items are deleted only after all configured storage readers fully observe the origin. A closed tab, a failed capture, or a capture cap can defer deletion until a complete read. Domain policy can still remove previously synced entries after a partial capture. A reconnect resends full state.
 
 Source: `internal/cookie/diff.go`, `internal/secret/diff.go`, `internal/webstorage/diff.go`
 

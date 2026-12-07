@@ -20,9 +20,14 @@ import (
 	"github.com/fsnotify/fsnotify"
 )
 
-// CookieReader is the slice of BrowserVault that Syncer needs.
+// CookieReader yields a complete inventory on success unless it also reports
+// unreadable slots.
 type CookieReader interface {
 	ReadCookies(ctx context.Context) ([]cookie.Cookie, error)
+}
+
+type cookieReaderWithUnreadable interface {
+	ReadCookiesWithUnreadable(context.Context) ([]cookie.Cookie, map[string]struct{}, error)
 }
 
 // SecretReader yields the current secrets from one source.
@@ -38,9 +43,14 @@ type KindedSecretReader interface {
 	Kind() string
 }
 
-// StorageReader yields the current localStorage items from one source.
+// StorageReader yields a complete inventory on success unless it also reports
+// which origins it fully observed.
 type StorageReader interface {
 	ReadStorage(ctx context.Context) ([]webstorage.Item, error)
+}
+
+type storageReaderWithCoverage interface {
+	ReadStorageWithCoverage(context.Context) ([]webstorage.Item, map[string]struct{}, error)
 }
 
 // Syncer turns successive vault, secret, and localStorage reads into sealed
@@ -229,8 +239,19 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	}
 	s.loadBaseline()
 	var allCookies []cookie.Cookie
+	unreadable := make(map[string]struct{})
 	for _, v := range s.Vaults {
-		cs, err := v.ReadCookies(ctx)
+		var cs []cookie.Cookie
+		var err error
+		if r, ok := v.(cookieReaderWithUnreadable); ok {
+			var skipped map[string]struct{}
+			cs, skipped, err = r.ReadCookiesWithUnreadable(ctx)
+			for key := range skipped {
+				unreadable[key] = struct{}{}
+			}
+		} else {
+			cs, err = v.ReadCookies(ctx)
+		}
 		if err != nil {
 			return err
 		}
@@ -241,6 +262,13 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 	}
 	curCookies := cookie.NewSnapshot(allCookies)
+	for key := range unreadable {
+		if old, wasSynced := s.prev.Cookies[key]; wasSynced && s.Policy.Permit(old.Host) {
+			if _, read := curCookies.Cookies[key]; !read {
+				curCookies.Cookies[key] = old
+			}
+		}
+	}
 	cookieDiff := curCookies.DiffFrom(s.prev)
 
 	var allSecrets []secret.Secret
@@ -311,9 +339,18 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	var curStorage webstorage.Snapshot
 	if len(s.Storage) > 0 {
 		var allItems []webstorage.Item
+		var coverage []map[string]struct{}
 		storageUnavailable := false
 		for _, r := range s.Storage {
-			items, err := r.ReadStorage(ctx)
+			var items []webstorage.Item
+			var err error
+			if reader, ok := r.(storageReaderWithCoverage); ok {
+				var origins map[string]struct{}
+				items, origins, err = reader.ReadStorageWithCoverage(ctx)
+				coverage = append(coverage, origins)
+			} else {
+				items, err = r.ReadStorage(ctx)
+			}
 			if err != nil {
 				storageUnavailable = true
 				break
@@ -333,6 +370,22 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 				}
 			}
 			curStorage = webstorage.NewSnapshot(permitted)
+			// An omitted item might still exist in any contributing reader.
+			// Keep its last sent entry until every reader covers the origin.
+			for key, old := range s.prevStorage.Items {
+				if _, read := curStorage.Items[key]; read {
+					continue
+				}
+				if host, ok := webstorage.OriginHost(old.Origin); !ok || !s.Policy.Permit(host) {
+					continue
+				}
+				for _, origins := range coverage {
+					if _, complete := origins[old.Origin]; !complete {
+						curStorage.Items[key] = old
+						break
+					}
+				}
+			}
 			storageDiff = curStorage.DiffFrom(s.prevStorage)
 			storageCommitted = true
 		}
