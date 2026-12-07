@@ -3,9 +3,12 @@ package surface
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -429,5 +432,286 @@ func TestChromeStoreFailedWriteLeavesUsableBackup(t *testing.T) {
 	}
 	if string(enc) != "E:keep-me" {
 		t.Fatalf("live DB should keep pre-transaction content after failed write, got %q", enc)
+	}
+}
+
+func TestChromeStorePrunesOldBackups(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Cookies")
+	makeChromeDB(t, path)
+
+	unrelated := []string{filepath.Join(dir, "Cookies.bakery"), filepath.Join(dir, "Other.bak.old")}
+	for _, file := range unrelated {
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if runtime.GOOS != "windows" {
+		link := filepath.Join(dir, "Cookies.bak.symlink")
+		if err := os.Symlink(unrelated[0], link); err != nil {
+			t.Fatal(err)
+		}
+		unrelated = append(unrelated, link)
+	}
+
+	cs, err := NewChromeStoreEnc(path, func(v string) ([]byte, error) { return []byte("E:" + v), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	row := cookie.Cookie{Host: "example.com", Name: "test", Path: "/"}
+	for i := 1; i <= 8; i++ {
+		row.Value = strconv.Itoa(i)
+		if err := cs.Apply(cookie.Diff{Upserts: []cookie.Cookie{row}}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 7 {
+			// Give the eighth snapshot a distinct mtime on coarse-grained filesystems.
+			older := time.Now().Add(-time.Hour)
+			for _, backup := range listCookieBackups(t, path) {
+				info, err := os.Lstat(backup)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if info.Mode().IsRegular() {
+					if err := os.Chtimes(backup, older, older); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+		}
+	}
+
+	var count int
+	var newest os.FileInfo
+	for _, backup := range listCookieBackups(t, path) {
+		info, err := os.Lstat(backup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().IsRegular() {
+			count++
+			if newest == nil || info.ModTime().After(newest.ModTime()) {
+				newest = info
+			}
+		}
+	}
+	if count != 5 {
+		t.Fatalf("after eight writes, got %d regular backups, want 5", count)
+	}
+	for _, file := range unrelated {
+		if _, err := os.Lstat(file); err != nil {
+			t.Fatalf("unrelated entry must survive pruning: %v", err)
+		}
+	}
+
+	db, err := sql.Open("sqlite", filepath.Join(dir, newest.Name()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var hasPreviousValue bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM cookies WHERE encrypted_value=?)`, []byte("E:7")).Scan(&hasPreviousValue); err != nil {
+		t.Fatal(err)
+	}
+	if !hasPreviousValue {
+		t.Fatal("newest backup is missing the state before the eighth write")
+	}
+}
+
+// The first snapshot is the profile as it was before this tool wrote to it, and
+// a manual copy is the operator's own file. Neither may ever be pruned.
+func TestChromeStorePruneKeepsFirstSnapshotAndManualCopies(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Cookies")
+	makeChromeDB(t, path)
+
+	manual := []string{
+		filepath.Join(dir, "Cookies.bak.orig"),
+		filepath.Join(dir, "Cookies.bak.pre-agentpantry"),
+		filepath.Join(dir, "Cookies.bak.20260101T000000Z.old"),
+		filepath.Join(dir, "Cookies.bak.20260101T000000Z.123"),
+		filepath.Join(dir, "Cookies.bak."),
+	}
+	for _, file := range manual {
+		if err := os.WriteFile(file, []byte("mine"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Oldest mtime in the directory: the mtime-ordered pruner deleted these first.
+		old := time.Now().Add(-48 * time.Hour)
+		if err := os.Chtimes(file, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	isManual := func(p string) bool {
+		for _, m := range manual {
+			if m == p {
+				return true
+			}
+		}
+		return false
+	}
+
+	cs, err := NewChromeStoreEnc(path, func(v string) ([]byte, error) { return []byte("E:" + v), nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.Close()
+
+	var first string
+	row := cookie.Cookie{Host: "example.com", Name: "test", Path: "/"}
+	for i := 1; i <= 12; i++ {
+		row.Value = strconv.Itoa(i)
+		if err := cs.Apply(cookie.Diff{Upserts: []cookie.Cookie{row}}); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			for _, b := range listCookieBackups(t, path) {
+				if !isManual(b) {
+					first = b
+				}
+			}
+			if first == "" {
+				t.Fatal("no snapshot after the first write")
+			}
+		}
+	}
+
+	for _, file := range manual {
+		data, err := os.ReadFile(file)
+		if err != nil || string(data) != "mine" {
+			t.Fatalf("manual copy %s must survive untouched: %v", filepath.Base(file), err)
+		}
+	}
+	var own int
+	for _, b := range listCookieBackups(t, path) {
+		if !isManual(b) {
+			own++
+		}
+	}
+	if own != 5 {
+		t.Fatalf("got %d snapshots after twelve writes, want the oldest plus four newest: %v", own, listCookieBackups(t, path))
+	}
+
+	bdb, err := sql.Open("sqlite", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bdb.Close()
+	var n int
+	if err := bdb.QueryRow(`SELECT COUNT(*) FROM cookies WHERE name=?`, "test").Scan(&n); err != nil {
+		t.Fatalf("the first snapshot must survive as readable SQLite: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("the first snapshot must predate every write, found %d written row(s)", n)
+	}
+}
+
+// Snapshots taken within one second are ordered by their counter as a number,
+// and never by mtime.
+func TestPruneCookieBackupsOrdersByNameNotMtime(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Cookies")
+	names := []string{"Cookies.bak.20261201T100000Z"}
+	for i := 1; i <= 11; i++ {
+		names = append(names, fmt.Sprintf("Cookies.bak.20261201T100000Z.%d", i))
+	}
+	same := time.Now().Add(-time.Hour)
+	for _, name := range names {
+		file := filepath.Join(dir, name)
+		if err := os.WriteFile(file, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(file, same, same); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A much older snapshot by name with the newest mtime must still count as oldest.
+	oldest := filepath.Join(dir, "Cookies.bak.20250101T000000Z")
+	if err := os.WriteFile(oldest, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	pruneCookieBackups(path, filepath.Join(dir, names[len(names)-1]))
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, e := range entries {
+		got = append(got, e.Name())
+	}
+	sort.Strings(got)
+	want := []string{
+		"Cookies.bak.20250101T000000Z",
+		"Cookies.bak.20261201T100000Z.10",
+		"Cookies.bak.20261201T100000Z.11",
+		"Cookies.bak.20261201T100000Z.8",
+		"Cookies.bak.20261201T100000Z.9",
+		"Cookies" + firstBackupMarker,
+	}
+	sort.Strings(want)
+	if strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("survivors = %v, want %v", got, want)
+	}
+}
+
+// A clock that steps backwards produces snapshots that sort before the real
+// first one. Neither the call that writes such a snapshot nor any later call
+// may delete the first snapshot (the profile before this tool wrote to it).
+func TestPruneCookieBackupsKeepsFirstSnapshotWhenClockStepsBack(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "Cookies")
+	write := func(name string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return filepath.Join(dir, name)
+	}
+	survivors := func() []string {
+		t.Helper()
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		for _, e := range entries {
+			got = append(got, e.Name())
+		}
+		sort.Strings(got)
+		return got
+	}
+	first := "Cookies.bak.20261201T100000Z"
+	pruneCookieBackups(path, write(first))   // the first write records it
+	write("Cookies.bak.20261201T100000Z.00") // not names this package writes
+	write("Cookies.bak.20261201T100000Z.05")
+	for _, name := range []string{
+		"Cookies.bak.20261201T110000Z", "Cookies.bak.20261201T120000Z",
+		"Cookies.bak.20261201T130000Z", "Cookies.bak.20261201T140000Z",
+		"Cookies.bak.20000101T000000Z", // clock at year 2000
+		"Cookies.bak.20000101T000001Z", // still wrong on the next write
+		"Cookies.bak.20261201T150000Z", // clock corrected
+	} {
+		pruneCookieBackups(path, write(name))
+	}
+	want := []string{
+		"Cookies.bak.20261201T100000Z",
+		"Cookies.bak.20261201T100000Z.00",
+		"Cookies.bak.20261201T100000Z.05",
+		"Cookies.bak.20261201T120000Z",
+		"Cookies.bak.20261201T130000Z",
+		"Cookies.bak.20261201T140000Z",
+		"Cookies.bak.20261201T150000Z",
+		"Cookies" + firstBackupMarker,
+	}
+	sort.Strings(want)
+	if got := survivors(); strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("survivors:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if raw, err := os.ReadFile(path + firstBackupMarker); err != nil || strings.TrimSpace(string(raw)) != first {
+		t.Fatalf("first-snapshot record = %q, %v; want %q", raw, err, first)
 	}
 }
