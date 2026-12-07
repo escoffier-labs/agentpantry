@@ -2,7 +2,7 @@
 
 Date: 2026-08-08
 Issue: [#52](https://github.com/escoffier-labs/agentpantry/issues/52)
-Status: **proposal / not approved for implementation**
+Status: **implemented** in v0.8.0
 
 ## AGENTS.md gate (blocking)
 

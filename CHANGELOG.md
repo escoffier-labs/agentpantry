@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+- Building from source now requires Go 1.27.4, the floor set by tailscale.com
+  1.106.1.
+
 ## v0.8.0 - 2026-11-18
 
 ### Security

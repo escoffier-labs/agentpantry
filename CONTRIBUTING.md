@@ -8,11 +8,14 @@ to preserve a small, auditable security boundary.
 Run these before opening a pull request:
 
 ```sh
-go test ./...
-go vet ./...
+./scripts/verify
+go test -race ./...
 make gosec
 make vuln
 ```
+
+`./scripts/verify` checks gofmt, builds the project, runs `go vet ./...`, and
+runs `go test ./...`.
 
 For changes to parsers, framing, filesystem writes, or browser cookie decoding,
 also run the relevant fuzz target:

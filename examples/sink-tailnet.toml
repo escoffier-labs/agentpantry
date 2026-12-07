@@ -1,0 +1,10 @@
+role = "sink"
+peer = "tailnet:8787"
+key_path = "/path/to/agentpantry/psk.key"
+surfaces = ["sidecar"]
+
+[tailnet]
+allow_nodes = ["nXXXXXXCNTRL"]
+allow_tags = ["tag:agentpantry-source"]
+allow_user_ids = []
+allow_loopback = false

@@ -4,6 +4,8 @@ Day-two commands and behavior: `doctor`, `receipts`, `status`, `inventory`, `run
 
 ## Operating
 
+On a source, `warn_expiry_days` optionally prints a warning when a synced cookie expires within the configured number of days. Set it to `0` (the default) to disable expiry warnings; it does not renew sessions.
+
 `agentpantry doctor` checks a configuration before you rely on it. It verifies
 that the pre-shared key exists, is 32 bytes, and is mode 0600, that the role
 and peer are well formed, and that the role-specific pieces are in place: on a
@@ -284,7 +286,7 @@ The plan reports:
 - whether `secrets_dir` and KeePass are enabled and present, the KeePass tag,
   and the `keepass_keyfile` and `keepass_pass_file` paths with their presence
   and mode
-- the local files a real run would write (`state.json`, plus receipts when
+- the local files a real run would write (`<config>.state.json` and `<config>.state.json.lock`, plus receipts when
   enabled)
 
 The plan reads the config and file metadata (`stat`) only. It does not load the
@@ -328,7 +330,7 @@ timer. Dial, handshake, or initial sync failures return a nonzero exit status.
 
 Local release archives can be built into `dist/`:
 
-    make package VERSION=v0.2.1
+    make package VERSION=vX.Y.Z
 
 The package target runs `go test ./...`, `go vet ./...`, `gosec`, and
 `govulncheck`, then cross-builds Linux, macOS, and Windows archives with build

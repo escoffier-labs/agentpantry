@@ -23,7 +23,7 @@
 <p align="center">
   <img src="https://shieldcn.dev/github/ci/escoffier-labs/agentpantry.svg?branch=master&workflow=ci.yml" alt="CI status">
   <img src="https://shieldcn.dev/github/release/escoffier-labs/agentpantry.svg" alt="Latest release">
-  <img src="https://shieldcn.dev/badge/go-1.26%2B-00ADD8.svg?logo=go&logoColor=white" alt="Go 1.26+">
+  <img src="https://shieldcn.dev/badge/go-1.27.4%2B-00ADD8.svg?logo=go&logoColor=white" alt="Go 1.27.4+">
   <img src="https://shieldcn.dev/badge/license-MIT-green.svg" alt="MIT license">
 </p>
 
@@ -100,6 +100,10 @@ Source: `internal/cdpvault/cdp.go`
 Each regular, non-hidden file in `secrets_dir` becomes one secret. Dotfiles such as `.env` are skipped. KeePass entries become secrets only when they carry the `keepass_tag` tag, which defaults to `agentpantry`.
 
 Source: `internal/secretsrc/secretsrc.go`, `internal/keepass/keepass.go`
+
+An optional `[onepassword]` source reads tagged items from a service-account
+vault through the `op` CLI. It requires a private token file; see [source
+configuration](docs/configuring-sources.md#1password-service-account).
 
 The live cookie database is never opened directly.
 
@@ -279,9 +283,12 @@ On the sink (agent machine):
 
 ```bash
 agentpantry init --role sink
-agentpantry keygen          # or: agentpantry pair --role sink
+agentpantry keygen          # or: agentpantry pair --role sink --bind <sink-address>:8787
 # copy ~/.config/agentpantry/psk.key to the source machine
-# edit config.toml: set peer to the bind address, e.g. 0.0.0.0:8787 over your VPN
+# pair listens on 127.0.0.1:8787 unless you pass --bind. That flag only moves
+# the one-time pairing listener; it does not change where the sink listens.
+# edit config.toml: set peer to the sink's bind address, reachable from the
+# source, e.g. over your VPN
 agentpantry doctor
 agentpantry sink
 ```
@@ -299,6 +306,14 @@ agentpantry source
 
 `init` writes a commented config and refuses to overwrite an existing one unless you pass `--force`. `doctor` validates the result and warns about misspelled config keys. Browser kinds, Windows notes, and app-bound Chrome are covered in [docs/configuring-sources.md](docs/configuring-sources.md). Copyable configs live in `examples/`.
 
+### Platform support
+
+| Platform | Chromium file reader | Other supported source readers |
+|---|---|---|
+| Linux | Yes, using the Secret Service or fixed `peanuts` fallback | Firefox and CDP |
+| Windows | Pre-app-bound (v10) cookies only, using DPAPI and the profile's `Local State`. App-bound (v20) cookies from Chrome 127 and later are skipped, so use CDP for those | Firefox and CDP |
+| macOS | No Keychain reader is implemented | Firefox and CDP only |
+
 ## Reference
 
 ### What can touch your sessions
@@ -310,6 +325,7 @@ Every path that reads, writes, or exposes cookies and secrets, and what limits i
 | Source read: Chromium and Firefox stores | Yes | No, only a private temp copy that is removed | `domains.allow` and `domains.deny`, explicit `cookie_path` |
 | Source read: CDP (`kind = "cdp"`) | Yes, including `localStorage` when enabled | No | Loopback URL only, `capture_localstorage` is off by default |
 | Source read: `secrets_dir` and KeePass | Yes | No | `[secret_names]`, KeePass tag opt-in, `0600` key file |
+| Source read: 1Password service-account vault | Yes, tagged fields | No | Pinned vault, tag selection, private token file, bounded `op` calls |
 | Wire (TCP or `--stdio`) | Sealed only | Sealed only | Pre-shared key, per-connection HKDF key, strict counter |
 | Sink sidecar | Read by `inventory`, `restore`, `browser` | Yes, plaintext | Mode `0600`, sink bind defaults to loopback |
 | Sink `chrome` surface | No | Yes, re-encrypted | Opt-in, intended for a profile that is not running |
@@ -424,7 +440,5 @@ Restrict the sink port to the source tag with a Tailscale grant or ACL as well.
 ## Acknowledgements
 
 Hat tip to [agentcookie](https://github.com/mvanhorn/agentcookie) for the spark.
-
-For tagged 1Password service-account secrets, see [source configuration](docs/configuring-sources.md#1password-service-account).
 
 Secret-source removals survive restart when the source retains its [bound real-path state file](docs/configuring-sources.md#secret-removal-across-restarts).

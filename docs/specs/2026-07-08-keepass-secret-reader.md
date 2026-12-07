@@ -9,9 +9,8 @@ KeePass (.kdbx) vault instead of a plaintext `secrets_dir`.
 ## Context
 
 agentpantry's named-secrets path is plaintext-at-rest on the source: `secretsrc.DirReader`
-(`internal/secretsrc/secretsrc.go`) reads each file in `secrets_dir` as one secret. Solomon
-now keeps his credentials in an encrypted KeePass vault (the "Marauders Map"), so the source
-can pull named secrets straight from that vault and the plaintext directory can go away. This
+(`internal/secretsrc/secretsrc.go`) reads each file in `secrets_dir` as one secret. The operator can keep credentials in an encrypted KeePass vault, so the source can
+pull named secrets from that vault instead of a plaintext directory. This
 gives agentpantry an **encrypted source of truth** for the secrets it distributes, with no new
 transport work: secrets still flow into the same AES-256-GCM frame.
 
@@ -146,7 +145,7 @@ resolver uses, so the vault gets one automation credential, not two.
 - Config round-trip test for the four new fields + an unknown-key test.
 - A `Syncer` test with a Reader stub that errors confirms secrets are left untouched
   (`secretsUnavailable` path).
-- Manual: `agentpantry doctor` against Solomon's real vault + key file reports the tagged count;
+- Manual: `agentpantry doctor` against the operator's real vault + key file reports the tagged count;
   `agentpantry source --stdio` emits a frame carrying the tagged secrets.
 - Run verifications through Brigade per repo policy:
   `brigade work verify run --target . --command "go test ./internal/keepass/... ./internal/config/..."`.
@@ -158,5 +157,5 @@ resolver uses, so the vault gets one automation credential, not two.
 
 ## Open questions
 - ~~Confirm gokeepasslib v3 opens our KDBX vault~~ - resolved by the de-risk spike (see above).
-- Key-file-only vs password+key-file for the live vault: spec supports both; Solomon picks the
+- Key-file-only vs password+key-file for the live vault: spec supports both; the operator picks the
   operational posture when we wire his real vault.

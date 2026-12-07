@@ -1,0 +1,20 @@
+role = "source"
+peer = "sink.example:8787"
+key_path = "/path/to/agentpantry/psk.key"
+keepass_path = "/path/to/vault.kdbx"
+keepass_keyfile = "/path/to/agentpantry/vault.key"
+keepass_tag = "agentpantry"
+warn_expiry_days = 7
+
+[[browsers]]
+kind = "chromium"
+profile = "Default"
+cookie_path = "/path/to/chromium/Default/Cookies"
+
+[domains]
+allow = ["github.com"]
+deny = []
+
+[receipts]
+enabled = true
+identity = "daily-driver"
