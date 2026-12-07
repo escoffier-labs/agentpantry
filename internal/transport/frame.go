@@ -12,6 +12,9 @@ import (
 // realistic cookie/secret diff while keeping that exposure small.
 const maxFrame = 8 << 20 // 8 MiB
 
+// MaxFrameSize is the maximum byte length of a sealed payload.
+const MaxFrameSize = maxFrame
+
 // WriteFrame writes a uint32 big-endian length prefix then the payload.
 func WriteFrame(w io.Writer, payload []byte) error {
 	if len(payload) > maxFrame {

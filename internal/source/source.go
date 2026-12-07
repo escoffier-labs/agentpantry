@@ -2,10 +2,13 @@ package source
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -61,12 +64,18 @@ type Syncer struct {
 	lockedPath            string
 	lockedBinding         state.Binding
 	bindingMismatchWarned bool
-	fullResend            bool
-	Clock                 state.Clock
+	// readerWarned holds the last warning printed per failing reader, and
+	// oversizedWarned the oversized items already reported, so a failure that
+	// lasts many cycles is logged once per episode instead of once per cycle.
+	readerWarned    map[string]string
+	oversizedWarned map[string]bool
+	oversizedNow    map[string]bool
+	fullResend      bool
+	Clock           state.Clock
 
 	// AfterSync, if set, is called at the end of each successful SyncOnce.
-	// sent reports whether a frame was written; cookies/secrets/storage are the
-	// upsert counts in that frame (0 when nothing was sent).
+	// sent reports whether any frames were written. The counts include upserts
+	// across all frames written in the cycle.
 	AfterSync func(sent bool, cookies, secrets, storage int)
 
 	// AfterPayload, if set, is called after a non-empty frame is written.
@@ -187,9 +196,9 @@ func filterSecrets(in []secret.Secret, p policy.Names) []secret.Secret {
 	return out
 }
 
-// readerKind labels reader i for collision reports.
-func readerKind(r SecretReader, i int) string {
-	if k, ok := r.(KindedSecretReader); ok {
+// readerKind labels reader i for diagnostics.
+func readerKind(r any, i int) string {
+	if k, ok := r.(interface{ Kind() string }); ok {
 		return k.Kind()
 	}
 	return fmt.Sprintf("reader#%d", i)
@@ -228,11 +237,19 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		return err
 	}
 	s.loadBaseline()
+	s.oversizedNow = nil
 	var allCookies []cookie.Cookie
-	for _, v := range s.Vaults {
+	var cookieErr error
+	for i, v := range s.Vaults {
 		cs, err := v.ReadCookies(ctx)
 		if err != nil {
-			return err
+			desc := describeReadError(readerKind(v, i), err)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			s.warnReader("cookie", desc)
+			cookieErr = &readerUnavailable{description: desc, cause: err}
+			break
 		}
 		for _, c := range cs {
 			if s.Policy.Permit(c.Host) {
@@ -240,8 +257,13 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			}
 		}
 	}
-	curCookies := cookie.NewSnapshot(allCookies)
-	cookieDiff := curCookies.DiffFrom(s.prev)
+	curCookies := s.prev
+	var cookieDiff cookie.Diff
+	if cookieErr == nil {
+		s.readerRecovered("cookie")
+		curCookies = cookie.NewSnapshot(allCookies)
+		cookieDiff = curCookies.DiffFrom(s.prev)
+	}
 
 	var allSecrets []secret.Secret
 	perReader := make([][]secret.Secret, 0, len(s.Secrets))
@@ -250,6 +272,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	for i, r := range s.Secrets {
 		ss, err := r.ReadSecrets(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			s.warnReader("secrets", describeReadError(readerKind(r, i), err))
 			secretsUnavailable = true
 			break
 		}
@@ -265,6 +291,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	// reader order.
 	var collisions []string
 	if !secretsUnavailable {
+		s.readerRecovered("secrets")
 		collisions = secretCollisions(perReader, kinds)
 	}
 
@@ -276,12 +303,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		// Same unavailable semantics as a failed read: no secret diff, so the
 		// sink keeps what it has and no deletes are sent. Cookies still proceed.
 		fmt.Fprintf(os.Stderr, "agentpantry: secret name collision across sources, leaving synced secrets untouched this cycle: %s\n", strings.Join(collisions, "; "))
-	} else if secretsUnavailable {
-		// A source secrets read failed (e.g. a vanished/unmounted dir). Leave the
-		// already-synced secrets on the sink untouched this cycle instead of
-		// emitting deletes for everything. Cookies still proceed.
-		fmt.Fprintln(os.Stderr, "agentpantry: secrets source unavailable this cycle, leaving synced secrets untouched")
-	} else {
+	} else if !secretsUnavailable {
 		curSecrets = secret.NewSnapshot(filterSecrets(allSecrets, s.SecretPolicy))
 		secretDiff = curSecrets.DiffFrom(s.prevSecrets)
 		for _, name := range s.baselineNames {
@@ -312,20 +334,20 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if len(s.Storage) > 0 {
 		var allItems []webstorage.Item
 		storageUnavailable := false
-		for _, r := range s.Storage {
+		for i, r := range s.Storage {
 			items, err := r.ReadStorage(ctx)
 			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				s.warnReader("localStorage", describeReadError(readerKind(r, i), err))
 				storageUnavailable = true
 				break
 			}
 			allItems = append(allItems, items...)
 		}
-		if storageUnavailable {
-			// Mirror the secrets policy: a transient capture failure leaves the
-			// already-synced localStorage on the sink untouched this cycle
-			// instead of emitting deletes for everything.
-			fmt.Fprintln(os.Stderr, "agentpantry: localStorage source unavailable this cycle, leaving synced storage untouched")
-		} else {
+		if !storageUnavailable {
+			s.readerRecovered("localStorage")
 			permitted := allItems[:0]
 			for _, it := range allItems {
 				if host, ok := webstorage.OriginHost(it.Origin); ok && s.Policy.Permit(host) {
@@ -338,16 +360,65 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 	}
 
-	commitPrev := func(sent bool) error {
+	p := wire.Payload{Cookies: cookieDiff, Secrets: secretDiff, Storage: storageDiff}
+	var result payloadResult
+	if err := s.sendPayload(ctx, p, &result); err != nil {
+		return err
+	}
+	s.oversizedWarned = s.oversizedNow
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Keep the last sent value for an oversized update, and the last sent
+	// entry for an oversized delete. A fresh oversized item remains absent.
+	unsentSecrets := make(map[string]bool)
+	for _, skipped := range result.skipped {
+		for _, item := range skipped.Cookies.Upserts {
+			keepPrevious(curCookies.Cookies, s.prev.Cookies, cookie.Key(item))
+		}
+		for _, key := range skipped.Cookies.Deletes {
+			keepPrevious(curCookies.Cookies, s.prev.Cookies, key)
+		}
+		for _, item := range skipped.Secrets.Upserts {
+			keepPrevious(curSecrets.Secrets, s.prevSecrets.Secrets, item.Name)
+			unsentSecrets[item.Name] = true
+		}
+		for _, name := range skipped.Secrets.Deletes {
+			keepPrevious(curSecrets.Secrets, s.prevSecrets.Secrets, name)
+			unsentSecrets[name] = true
+		}
+		for _, item := range skipped.Storage.Upserts {
+			keepPrevious(curStorage.Items, s.prevStorage.Items, webstorage.Key(item))
+		}
+		for _, key := range skipped.Storage.Deletes {
+			keepPrevious(curStorage.Items, s.prevStorage.Items, key)
+		}
+	}
+	var pendingBaseline []string
+	if len(unsentSecrets) != 0 {
+		newDeletes = slices.DeleteFunc(newDeletes, func(name string) bool { return unsentSecrets[name] })
+		for _, name := range s.baselineNames {
+			if unsentSecrets[name] {
+				pendingBaseline = append(pendingBaseline, name)
+			}
+		}
+	}
+
+	commitPrev := func() error {
 		st := s.diskState
 		droppedTombstones := 0
 		now := s.now().Unix()
-		st.LastSyncUnix = now
-		if sent {
+		// A cycle that could not read the cookies is not a completed sync:
+		// status should keep showing when the last full one happened.
+		if cookieErr == nil {
+			st.LastSyncUnix = now
+		}
+		if result.sent {
 			st.LastSentUnix = now
-			st.Cookies = len(cookieDiff.Upserts)
-			st.Secrets = len(secretDiff.Upserts)
-			st.Storage = len(storageDiff.Upserts)
+			st.Cookies = result.cookies
+			st.Secrets = result.secrets
+			st.Storage = result.storage
 		}
 		if secretsCommitted {
 			binding := s.Binding
@@ -372,6 +443,11 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			for name := range curSecrets.Secrets {
 				st.ExportedSecrets = append(st.ExportedSecrets, name)
 			}
+			for _, name := range pendingBaseline {
+				if _, present := curSecrets.Secrets[name]; !present {
+					st.ExportedSecrets = append(st.ExportedSecrets, name)
+				}
+			}
 			sort.Strings(st.ExportedSecrets)
 		}
 		// An invalid state file is replaced only after a fully successful secret
@@ -387,7 +463,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		s.prev = curCookies
 		if secretsCommitted {
 			s.prevSecrets = curSecrets
-			s.baselineNames = nil
+			s.baselineNames = pendingBaseline
 			s.fullResend = false
 		}
 		if storageCommitted {
@@ -396,33 +472,45 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		return nil
 	}
 
-	p := wire.Payload{Cookies: cookieDiff, Secrets: secretDiff, Storage: storageDiff}
-	if p.IsEmpty() {
-		if err := commitPrev(false); err != nil {
-			return err
-		}
-		s.afterSync(false, 0, 0, 0)
-		return nil
-	}
-	raw, err := json.Marshal(p)
-	if err != nil {
+	if err := commitPrev(); err != nil {
 		return err
 	}
-	frame, err := s.Sealer.Seal(raw)
-	if err != nil {
-		return err
+	s.afterSync(result.sent, result.cookies, result.secrets, result.storage)
+	return cookieErr
+}
+
+// missingDirResync is the resync interval Watch falls back to when a watched
+// directory does not exist and no interval was configured.
+const missingDirResync = 60 * time.Second
+
+// watchKey is the form a watched path is compared in. Windows paths are
+// case-insensitive, and fsnotify reports the on-disk spelling there, which
+// can differ from the configured one.
+func watchKey(p string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(p)
 	}
-	if err := transport.WriteFrame(s.Out, frame); err != nil {
-		return err
+	return p
+}
+
+// warnReader prints a reader failure once per episode: again only when the
+// description changes or after the reader has recovered.
+func (s *Syncer) warnReader(kind, desc string) {
+	if s.readerWarned[kind] == desc {
+		return
 	}
-	if err := commitPrev(true); err != nil {
-		return err
+	if s.readerWarned == nil {
+		s.readerWarned = map[string]string{}
 	}
-	s.afterSync(true, len(cookieDiff.Upserts), len(secretDiff.Upserts), len(storageDiff.Upserts))
-	if s.AfterPayload != nil {
-		s.AfterPayload(p)
+	s.readerWarned[kind] = desc
+	fmt.Fprintf(os.Stderr, "agentpantry: %s source unavailable, leaving synced data untouched until it recovers: %s\n", kind, desc)
+}
+
+func (s *Syncer) readerRecovered(kind string) {
+	if _, failing := s.readerWarned[kind]; failing {
+		delete(s.readerWarned, kind)
+		fmt.Fprintf(os.Stderr, "agentpantry: %s source available again\n", kind)
 	}
-	return nil
 }
 
 func (s *Syncer) now() time.Time {
@@ -447,13 +535,54 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 		return err
 	}
 	defer w.Close()
+	watched := make(map[string]bool) // true for a whole directory or a direct watch
+	files := make(map[string]bool)
+	addAs := make(map[string]string) // watch key -> the spelling to hand to the watcher
+	addFile := func(p string) {
+		// A directory watch survives atomic replacement of the file and
+		// sees updates to the SQLite journal and WAL.
+		k := watchKey(p)
+		files[k], files[k+"-wal"], files[k+"-journal"] = true, true, true
+		dir := watchKey(filepath.Dir(p))
+		if _, exists := watched[dir]; !exists {
+			watched[dir] = false
+			addAs[dir] = filepath.Dir(p)
+		}
+	}
 	for _, p := range paths {
+		p = filepath.Clean(p)
+		info, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) || (err == nil && info.Mode().IsRegular()) {
+			addFile(p)
+			// A symlinked store is written through its target, and those
+			// events carry the target's path, so watch that directory too.
+			if real, rerr := filepath.EvalSymlinks(p); rerr == nil && filepath.Clean(real) != p {
+				addFile(filepath.Clean(real))
+			}
+		} else if err != nil {
+			return err
+		} else {
+			watched[watchKey(p)] = true
+			addAs[watchKey(p)] = p
+		}
+	}
+	for _, p := range addAs {
 		if err := w.Add(p); err != nil {
+			// A directory that does not exist yet must not end Watch before
+			// the first sync. Nothing can announce its creation, so poll: turn
+			// the periodic resync on if the operator left it off.
+			if errors.Is(err, os.ErrNotExist) {
+				if resync <= 0 {
+					resync = missingDirResync
+				}
+				fmt.Fprintf(os.Stderr, "agentpantry: not watching %q: directory does not exist; re-reading every %s until it does\n", p, resync)
+				continue
+			}
 			return err
 		}
 	}
 
-	if err := s.SyncOnce(ctx); err != nil {
+	if err := s.SyncOnce(ctx); err != nil && !errors.Is(err, ErrSourceUnavailable) {
 		return err
 	}
 
@@ -470,9 +599,13 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case _, ok := <-w.Events:
+		case event, ok := <-w.Events:
 			if !ok {
 				return nil
+			}
+			name := watchKey(filepath.Clean(event.Name))
+			if !files[name] && !watched[name] && !watched[filepath.Dir(name)] {
+				continue
 			}
 			if timer == nil {
 				timer = time.NewTimer(debounce)
@@ -486,11 +619,11 @@ func (s *Syncer) Watch(ctx context.Context, paths []string, debounce, resync tim
 			}
 			return err
 		case <-timerC:
-			if err := s.SyncOnce(ctx); err != nil {
+			if err := s.SyncOnce(ctx); err != nil && !errors.Is(err, ErrSourceUnavailable) {
 				return err
 			}
 		case <-resyncC:
-			if err := s.SyncOnce(ctx); err != nil {
+			if err := s.SyncOnce(ctx); err != nil && !errors.Is(err, ErrSourceUnavailable) {
 				return err
 			}
 		}

@@ -404,8 +404,13 @@ func cmdSource(args []string) error {
 			PassFile: c.KeepassPassFile,
 			Tag:      c.KeepassTagOrDefault(),
 		})
-		if _, statErr := os.Stat(c.KeepassPath); statErr == nil {
-			paths = append(paths, c.KeepassPath) // a vault save triggers a resync
+		// A vault save triggers a resync, including creation after startup.
+		_, statErr := os.Stat(c.KeepassPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			_, statErr = os.Stat(filepath.Dir(c.KeepassPath))
+		}
+		if statErr == nil {
+			paths = append(paths, c.KeepassPath)
 		}
 	}
 
@@ -464,7 +469,7 @@ func cmdSource(args []string) error {
 		syncer.Sealer = sealer
 		syncer.Out = os.Stdout
 		if *once {
-			fmt.Fprintf(os.Stderr, "source: syncing once from %d store(s), streaming frame to stdout\n", len(paths))
+			fmt.Fprintf(os.Stderr, "source: syncing once from %d store(s), streaming frames to stdout\n", len(paths))
 			return syncOnce()
 		}
 		fmt.Fprintf(os.Stderr, "source: watching %d store(s), streaming frames to stdout\n", len(paths))
@@ -472,9 +477,10 @@ func cmdSource(args []string) error {
 	}
 
 	// TCP: reconnect with capped backoff so a sink restart or blip recovers.
+	dialer := net.Dialer{Timeout: 10 * time.Second}
 	if *once {
 		fmt.Printf("source: syncing once from %d store(s), pushing to %s\n", len(paths), c.Peer)
-		conn, derr := net.Dial("tcp", c.Peer)
+		conn, derr := dialer.DialContext(ctx, "tcp", c.Peer)
 		if derr != nil {
 			return derr
 		}
@@ -504,7 +510,7 @@ func cmdSource(args []string) error {
 		if ctx.Err() != nil {
 			return nil
 		}
-		conn, derr := net.Dial("tcp", c.Peer)
+		conn, derr := dialer.DialContext(ctx, "tcp", c.Peer)
 		if derr != nil {
 			if !sleepCtx(ctx, source.Backoff(attempt)) {
 				return nil
@@ -538,8 +544,7 @@ func cmdSource(args []string) error {
 		syncer.Out = conn
 		syncer.Reset()
 		attempt = 0
-		werr := syncer.Watch(ctx, paths, 500*time.Millisecond, resync)
-		_ = conn.Close()
+		werr := watchSourceConnection(ctx, conn, syncer, paths, resync)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -549,6 +554,35 @@ func cmdSource(args []string) error {
 		}
 		attempt++
 	}
+}
+
+// watchSourceConnection owns conn after the salt exchange. The sink sends no
+// bytes after the salt, so either a read error or a byte ends the session.
+func watchSourceConnection(ctx context.Context, conn net.Conn, syncer *source.Syncer, paths []string, resync time.Duration) error {
+	session, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stopClose := context.AfterFunc(session, func() { _ = conn.Close() })
+	defer stopClose()
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		var unexpected [1]byte
+		_, err := io.ReadFull(conn, unexpected[:])
+		if err == nil {
+			err = errors.New("unexpected data from sink")
+		}
+		cancel(err)
+	}()
+
+	err := syncer.Watch(session, paths, 500*time.Millisecond, resync)
+	cause := context.Cause(session)
+	_ = conn.Close()
+	<-readDone
+	if cause != nil {
+		return cause
+	}
+	return err
 }
 
 // warnNearExpiry writes one advisory line per cookie expiring within the window
