@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/escoffier-labs/agentpantry/internal/cdpvault"
 	"github.com/escoffier-labs/agentpantry/internal/cookie"
+	"github.com/escoffier-labs/agentpantry/internal/secret"
 	"github.com/escoffier-labs/agentpantry/internal/state"
 	"github.com/escoffier-labs/agentpantry/internal/vault"
 	"github.com/escoffier-labs/agentpantry/internal/webstorage"
@@ -340,6 +342,215 @@ func TestOversizedBrowserBaselineBlocksSend(t *testing.T) {
 	}
 	if s.Out.(*bytes.Buffer).Len() != 0 {
 		t.Fatal("oversized state reached the stream")
+	}
+}
+
+func TestOversizedStorageDoesNotStarveSecretRevocation(t *testing.T) {
+	const origin = "https://github.com"
+	keep := webstorage.Item{Origin: origin, Key: "keep"}
+	small := webstorage.Item{Origin: origin, Key: "small"}
+	huge := webstorage.Item{Origin: origin, Key: strings.Repeat("\x01", state.MaxStateBytes/6)}
+	path := filepath.Join(t.TempDir(), "state.json")
+	reader := &staticStorage{items: []webstorage.Item{keep}}
+	s := newStorageSyncer(t, reader, new([]int))
+	s.StatePath, s.Binding = path, testBinding(t, path)
+	s.Secrets = []SecretReader{fakeSecrets{ss: []secret.Secret{{Name: "OLD", Value: "fixture"}}}}
+	t.Cleanup(func() { _ = s.Close() })
+	out := s.Out.(*bytes.Buffer)
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+
+	reader.items = []webstorage.Item{huge, small}
+	s.Secrets = nil
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p := decodePayload(t, out)
+	if !slices.Equal(p.Secrets.Deletes, []string{"OLD"}) || !slices.Equal(p.Storage.Upserts, []webstorage.Item{small}) || len(p.Storage.Deletes) != 0 {
+		t.Fatal("oversized key interfered with the revocation, admissible upsert, or prior browser authority")
+	}
+	if err := s.SyncOnce(t.Context()); err == nil || !strings.Contains(err.Error(), "source state exceeds 4 MiB limit") {
+		t.Fatalf("expected an oversized-only diagnostic, got %v", err)
+	}
+	if out.Len() != 0 {
+		t.Fatal("oversized-only cycle sent a frame")
+	}
+	st, err := state.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(st.ExportedStorageKeys, []string{webstorage.Key(keep), webstorage.Key(small)}) || len(st.Tombstones) != 1 || st.Tombstones[0].Name != "OLD" {
+		t.Fatal("state lost prior authority or recorded an omitted key")
+	}
+
+	// An absent storage reader is not evidence of absence. A later complete
+	// observation can still revoke the key retained through the oversized read.
+	s.Storage = nil
+	s.Reset()
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p = decodePayload(t, out)
+	if len(p.Storage.Deletes) != 0 {
+		t.Fatal("an unconfigured storage reader authorized deletes")
+	}
+	reader.items = []webstorage.Item{small}
+	s.Storage = []StorageReader{reader}
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p = decodePayload(t, out)
+	if !slices.Equal(p.Storage.Deletes, []string{webstorage.Key(keep)}) {
+		t.Fatal("complete observation failed to delete the previously retained key")
+	}
+}
+
+func TestCapacityFallbackSendsRevocationsWithoutAdvancingBaseline(t *testing.T) {
+	for _, mode := range []string{"crowded-baseline", "oversized-frame"} {
+		t.Run(mode, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "state.json")
+			reader := &staticStorage{}
+			s := newStorageSyncer(t, reader, new([]int))
+			s.StatePath, s.Binding = path, testBinding(t, path)
+			t.Cleanup(func() { _ = s.Close() })
+			st := state.State{Binding: &s.Binding, ExportedSecrets: []string{"OLD"}}
+			if mode == "crowded-baseline" {
+				// A legacy writer could fill the file without leaving room
+				// to turn one exported name into its larger tombstone.
+				item := webstorage.Item{Origin: "https://github.com", Key: "legacy"}
+				st.ExportedStorageKeys = []string{webstorage.Key(item)}
+				if err := state.Save(path, st); err != nil {
+					t.Fatal(err)
+				}
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				st.ExportedStorageKeys[0] += strings.Repeat("k", state.MaxStateBytes-int(info.Size()))
+				s.Storage = nil
+			} else {
+				reader.items = []webstorage.Item{{Origin: "https://github.com", Key: "fits-state", Value: strings.Repeat("v", 8<<20)}}
+			}
+			if err := state.Save(path, st); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.SyncOnce(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			p := decodePayload(t, s.Out.(*bytes.Buffer))
+			if !slices.Equal(p.Secrets.Deletes, []string{"OLD"}) || !p.Storage.IsEmpty() {
+				t.Fatal("capacity fallback did not send a revocation-only frame")
+			}
+			got, err := state.Load(path)
+			if err != nil || !slices.Equal(got.ExportedSecrets, st.ExportedSecrets) || !slices.Equal(got.ExportedStorageKeys, st.ExportedStorageKeys) {
+				t.Fatal("fallback changed prior deletion authority")
+			}
+		})
+	}
+}
+
+type frameWriteFunc func([]byte) (int, error)
+
+func (f frameWriteFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestReconnectAfterFrameAndStateFailure(t *testing.T) {
+	for _, mode := range []string{"save-failure", "partial-write", "full-write-with-error", "short-write"} {
+		t.Run(mode, func(t *testing.T) {
+			const value = "synthetic-value-not-for-state"
+			item := webstorage.Item{Origin: "https://github.com", Key: "new", Value: value}
+			c := cookie.Cookie{Host: "github.com", Name: "new", Path: "/", Value: value}
+			path := filepath.Join(t.TempDir(), "state.json")
+			reader := &staticStorage{items: []webstorage.Item{item}}
+			cookies := &partialCookieReader{cookies: []cookie.Cookie{c}}
+			s := newStorageSyncer(t, reader, new([]int))
+			s.StatePath, s.Binding = path, testBinding(t, path)
+			s.Vaults = []CookieReader{cookies}
+			s.Secrets = []SecretReader{fakeSecrets{ss: []secret.Secret{{Name: "NEW", Value: value}}}}
+			t.Cleanup(func() { _ = s.Close() })
+			if err := state.Save(path, state.State{Binding: &s.Binding}); err != nil {
+				t.Fatal(err)
+			}
+			var out bytes.Buffer
+			calls := 0
+			failure := errors.New("fixture write failure")
+			s.Out = frameWriteFunc(func(p []byte) (int, error) {
+				calls++
+				if calls == 1 {
+					return out.Write(p)
+				}
+				switch mode {
+				case "partial-write":
+					n, _ := out.Write(p[:len(p)/2])
+					return n, failure
+				case "full-write-with-error":
+					n, _ := out.Write(p)
+					return n, failure
+				case "short-write":
+					return out.Write(p[:len(p)/2])
+				}
+				if err := os.Rename(path, path+".old"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+				return out.Write(p)
+			})
+			err := s.SyncOnce(t.Context())
+			switch mode {
+			case "partial-write":
+				if err != failure {
+					t.Fatalf("expected known stream failure, got %v", err)
+				}
+			case "full-write-with-error":
+				if !errors.Is(err, failure) || !strings.Contains(err.Error(), "delivery uncertain") {
+					t.Fatalf("expected ambiguous delivery, got %v", err)
+				}
+			case "short-write":
+				if !errors.Is(err, io.ErrShortWrite) {
+					t.Fatalf("expected short write, got %v", err)
+				}
+			case "save-failure":
+				if err == nil || !strings.Contains(err.Error(), "persist source state") {
+					t.Fatalf("expected state save failure, got %v", err)
+				}
+			}
+			if mode == "save-failure" {
+				p := decodePayload(t, &out)
+				if len(p.Cookies.Upserts) != 1 || len(p.Storage.Upserts) != 1 || len(p.Secrets.Upserts) != 1 {
+					t.Fatal("save failed before the complete frame was written")
+				}
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(path+".old", path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out.Reset()
+			s.Out = &out
+			s.Reset()
+			reader.items, cookies.cookies, s.Secrets = nil, nil, nil
+			if err := s.SyncOnce(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if mode == "save-failure" {
+				p := decodePayload(t, &out)
+				if !slices.Equal(p.Storage.Deletes, []string{webstorage.Key(item)}) ||
+					!slices.Equal(p.Cookies.Deletes, []string{cookie.Key(c)}) || !slices.Equal(p.Secrets.Deletes, []string{"NEW"}) {
+					t.Fatal("reconnect lost revocations after a successful stream write")
+				}
+			}
+			if out.Len() != 0 {
+				t.Fatal("failed stream write authorized a new deletion")
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil || bytes.Contains(raw, []byte(value)) {
+				t.Fatal("state unreadable or contains a value")
+			}
+		})
 	}
 }
 

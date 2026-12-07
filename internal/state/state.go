@@ -24,6 +24,9 @@ const MaxTombstones = 1000
 // MaxStateBytes bounds serialized state, including its binding and deletion keys.
 const MaxStateBytes = 4 << 20
 
+// ErrTooLarge reports that state exceeds its serialized size limit.
+var ErrTooLarge = errors.New("source state exceeds 4 MiB limit")
+
 // Tombstone retains a deleted name for bounded replay after a lost sink apply.
 type Tombstone struct {
 	Name        string `json:"name"`
@@ -72,7 +75,7 @@ func Load(path string) (State, error) {
 		return State{}, errors.New("source state must be a regular file")
 	}
 	if info.Size() > MaxStateBytes {
-		return State{}, errors.New("source state exceeds 4 MiB limit")
+		return State{}, ErrTooLarge
 	}
 	b, err := io.ReadAll(io.LimitReader(f, MaxStateBytes+1))
 	if err != nil {
@@ -85,7 +88,7 @@ func Load(path string) (State, error) {
 func decode(b []byte) (State, error) {
 	var s State
 	if len(b) > MaxStateBytes {
-		return State{}, errors.New("source state exceeds 4 MiB limit")
+		return State{}, ErrTooLarge
 	}
 	b = bytes.TrimSpace(b)
 	if len(b) == 0 || b[0] != '{' {
@@ -124,7 +127,7 @@ func PrepareSave(path string, s State) (func() error, error) {
 		return nil, err
 	}
 	if len(b) > MaxStateBytes {
-		return nil, errors.New("source state exceeds 4 MiB limit")
+		return nil, ErrTooLarge
 	}
 	return func() error {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
@@ -136,6 +139,19 @@ func PrepareSave(path string, s State) (func() error, error) {
 		WarnDroppedTombstones(dropped)
 		return nil
 	}, nil
+}
+
+// BrowserKeyBudget reserves space for existing state before admitting new
+// browser keys. Leave room for both array fields if they are currently absent.
+func BrowserKeyBudget(s State) (int, error) {
+	// PrepareSave encodes a nil secret inventory as an empty array. Sorting
+	// lists does not affect size, and tombstones are already capped by callers.
+	if s.ExportedSecrets == nil {
+		s.ExportedSecrets = []string{}
+	}
+	b, err := json.MarshalIndent(s, "", "  ")
+	const arrayFields = len(",\n  \"exported_cookie_keys\": [\n  ]") + len(",\n  \"exported_storage_keys\": [\n  ]")
+	return MaxStateBytes - len(b) - arrayFields, err
 }
 
 // CapTombstones retains the newest first-send deadlines with deterministic ties.

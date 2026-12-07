@@ -3,6 +3,7 @@ package source
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -85,7 +86,8 @@ type Syncer struct {
 
 	baselineLoaded bool
 	baselineNames  []string
-	diskState      state.State
+	baselineState  state.State
+	unsavedState   *state.State // metadata from a complete stream write under this lease
 	stateUsable    bool
 	cookieKeys     []string
 	storageKeys    []string
@@ -136,6 +138,7 @@ func (s *Syncer) Close() error {
 	}
 	err := s.stateLock.Close()
 	s.stateLock = nil
+	s.unsavedState = nil
 	s.cookieKeys = nil
 	s.storageKeys = nil
 	s.Reset()
@@ -153,14 +156,19 @@ func (s *Syncer) loadBaseline() {
 	if s.StatePath == "" {
 		return
 	}
-	// Only a matching state file may restore browser deletion authority here.
+	// A prior successful stream write can be newer than the file. OpenState
+	// checked that this process still holds the same path and binding lease.
+	if s.unsavedState != nil {
+		s.useBaseline(*s.unsavedState)
+		return
+	}
 	s.cookieKeys = nil
 	s.storageKeys = nil
 	st, err := state.Load(s.StatePath)
 	s.stateUsable = err == nil
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "agentpantry: warning: source state %q could not be loaded; no secret deletion baseline or browser deletion baseline\n", s.StatePath)
-		s.diskState = state.State{}
+		s.baselineState = state.State{}
 		return
 	}
 	if st.Binding == nil || *st.Binding != s.Binding {
@@ -172,10 +180,14 @@ func (s *Syncer) loadBaseline() {
 			}
 		}
 
-		s.diskState = state.State{}
+		s.baselineState = state.State{}
 		return
 	}
-	s.diskState = st
+	s.useBaseline(st)
+}
+
+func (s *Syncer) useBaseline(st state.State) {
+	s.baselineState = st
 	s.baselineNames = append([]string(nil), st.ExportedSecrets...)
 	s.cookieKeys = st.ExportedCookieKeys
 	s.storageKeys = st.ExportedStorageKeys
@@ -267,6 +279,45 @@ func reconcileBrowserKeys[T any](delivered []string, current, previous map[strin
 	return slices.Compact(keys), slices.Compact(deletes)
 }
 
+func browserKeyScope(key string) string {
+	scope, _, _ := strings.Cut(key, "\x00")
+	return scope
+}
+
+// admitBrowserKeys spends state space only on new keys. The caller reserves
+// existing keys first and treats any scope with an omitted key as incomplete.
+func admitBrowserKeys[T any](delivered []string, current map[string]T, budget *int) (map[string]bool, int) {
+	known := make(map[string]bool, len(delivered))
+	for _, key := range delivered {
+		known[key] = true
+	}
+	var candidates []string
+	for key := range current {
+		if !known[key] {
+			candidates = append(candidates, key)
+		}
+	}
+	slices.Sort(candidates)
+	incomplete := make(map[string]bool)
+	omitted := 0
+	for _, key := range candidates {
+		// Each indented array element adds a newline, four spaces and
+		// a comma, plus the JSON string including any escapes.
+		const elementOverhead = 6
+		if len(key) <= *budget-elementOverhead {
+			encoded, _ := json.Marshal(key) // A string always marshals.
+			if size := len(encoded) + elementOverhead; size <= *budget {
+				*budget -= size
+				continue
+			}
+		}
+		delete(current, key)
+		incomplete[browserKeyScope(key)] = true
+		omitted++
+	}
+	return incomplete, omitted
+}
+
 // SyncOnce performs a single read-diff-send cycle.
 func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if err := s.OpenState(); err != nil {
@@ -297,13 +348,6 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 	}
 	curCookies := cookie.NewSnapshot(allCookies)
-	cookieKeys, cookieDeletes := reconcileBrowserKeys(s.cookieKeys, curCookies.Cookies, s.prev.Cookies, func(key string) bool {
-		host, _, _ := strings.Cut(key, "\x00")
-		_, skipped := unreadable[key]
-		return !s.Policy.Permit(host) || (len(s.Vaults) > 0 && !skipped)
-	})
-	cookieDiff := curCookies.DiffFrom(s.prev)
-	cookieDiff.Deletes = cookieDeletes
 
 	var allSecrets []secret.Secret
 	perReader := make([][]secret.Secret, 0, len(s.Secrets))
@@ -357,7 +401,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			for _, name := range secretDiff.Deletes {
 				deleted[name] = true
 			}
-			for _, tomb := range s.diskState.Tombstones {
+			for _, tomb := range s.baselineState.Tombstones {
 				if _, present := curSecrets.Secrets[tomb.Name]; !present && tomb.ExpiresUnix > s.now().Unix() && !deleted[tomb.Name] {
 					secretDiff.Deletes = append(secretDiff.Deletes, tomb.Name)
 					deleted[tomb.Name] = true
@@ -396,38 +440,10 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 	}
 	curStorage := webstorage.NewSnapshot(permitted)
-	storageKeys, storageDeletes := reconcileBrowserKeys(s.storageKeys, curStorage.Items, s.prevStorage.Items, func(key string) bool {
-		origin, _, _ := strings.Cut(key, "\x00")
-		if host, ok := webstorage.OriginHost(origin); !ok || !s.Policy.Permit(host) {
-			return true
-		}
-		if !storageComplete {
-			return false
-		}
-		// Any contributing reader without coverage can still hold the item.
-		for _, origins := range coverage {
-			if _, complete := origins[origin]; !complete {
-				return false
-			}
-		}
-		return true
-	})
-	storageDiff := curStorage.DiffFrom(s.prevStorage)
-	storageDiff.Deletes = storageDeletes
 
-	p := wire.Payload{Cookies: cookieDiff, Secrets: secretDiff, Storage: storageDiff}
-	st := s.diskState
-	st.ExportedCookieKeys = cookieKeys
-	st.ExportedStorageKeys = storageKeys
+	st := s.baselineState
 	droppedTombstones := 0
 	now := s.now().Unix()
-	st.LastSyncUnix = now
-	if !p.IsEmpty() {
-		st.LastSentUnix = now
-		st.Cookies = len(cookieDiff.Upserts)
-		st.Secrets = len(secretDiff.Upserts)
-		st.Storage = len(storageDiff.Upserts)
-	}
 	if secretsCommitted {
 		tombs := map[string]state.Tombstone{}
 		for _, tomb := range st.Tombstones {
@@ -451,25 +467,97 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 		sort.Strings(st.ExportedSecrets)
 	}
+
 	// An invalid state file is replaced only after a fully successful secret
-	// read. Check the size before sending and publish the state after writing.
-	var save func() error
-	if s.StatePath != "" && (s.stateUsable || secretsCommitted) {
+	// read. New browser keys need a state commit whenever a path is configured.
+	saveState := s.StatePath != "" && (s.stateUsable || secretsCommitted || s.unsavedState != nil)
+	if saveState {
 		binding := s.Binding
 		st.Binding = &binding
-		var err error
+	}
+	st.ExportedCookieKeys, st.ExportedStorageKeys = s.cookieKeys, s.storageKeys
+	st.LastSyncUnix, st.LastSentUnix = now, max(now, st.LastSentUnix)
+	// These upper bounds also reserve space for frame status before admission.
+	st.Cookies = max(st.Cookies, len(curCookies.Cookies))
+	st.Secrets = max(st.Secrets, len(secretDiff.Upserts))
+	st.Storage = max(st.Storage, len(curStorage.Items))
+	budget, err := state.BrowserKeyBudget(st)
+	if err != nil {
+		return fmt.Errorf("size source state: %w", err)
+	}
+	if s.StatePath != "" && !saveState {
+		budget = 0
+	}
+	incompleteHosts, omittedCookies := admitBrowserKeys(s.cookieKeys, curCookies.Cookies, &budget)
+	incompleteOrigins, omittedStorage := admitBrowserKeys(s.storageKeys, curStorage.Items, &budget)
+	omitted := omittedCookies + omittedStorage
+	if omitted > 0 {
+		if s.StatePath != "" && !saveState {
+			fmt.Fprintf(os.Stderr, "agentpantry: deferred %d browser upsert(s) while source state is unavailable\n", omitted)
+		} else {
+			fmt.Fprintf(os.Stderr, "agentpantry: deferred %d browser upsert(s): %v\n", omitted, state.ErrTooLarge)
+		}
+	}
+	cookieKeys, cookieDeletes := reconcileBrowserKeys(s.cookieKeys, curCookies.Cookies, s.prev.Cookies, func(key string) bool {
+		host := browserKeyScope(key)
+		_, skipped := unreadable[key]
+		return !s.Policy.Permit(host) || (len(s.Vaults) > 0 && !skipped && !incompleteHosts[host])
+	})
+	storageKeys, storageDeletes := reconcileBrowserKeys(s.storageKeys, curStorage.Items, s.prevStorage.Items, func(key string) bool {
+		origin := browserKeyScope(key)
+		if host, ok := webstorage.OriginHost(origin); !ok || !s.Policy.Permit(host) {
+			return true
+		}
+		if !storageComplete || incompleteOrigins[origin] {
+			return false
+		}
+		// Any contributing reader without coverage can still hold the item.
+		for _, origins := range coverage {
+			if _, complete := origins[origin]; !complete {
+				return false
+			}
+		}
+		return true
+	})
+	cookieDiff := curCookies.DiffFrom(s.prev)
+	cookieDiff.Deletes = cookieDeletes
+	storageDiff := curStorage.DiffFrom(s.prevStorage)
+	storageDiff.Deletes = storageDeletes
+	p := wire.Payload{Cookies: cookieDiff, Secrets: secretDiff, Storage: storageDiff}
+	st.ExportedCookieKeys, st.ExportedStorageKeys = cookieKeys, storageKeys
+	if p.IsEmpty() {
+		st.LastSentUnix = s.baselineState.LastSentUnix
+		st.Cookies, st.Secrets, st.Storage = s.baselineState.Cookies, s.baselineState.Secrets, s.baselineState.Storage
+	} else {
+		st.LastSentUnix = now
+		st.Cookies = len(cookieDiff.Upserts)
+		st.Secrets = len(secretDiff.Upserts)
+		st.Storage = len(storageDiff.Upserts)
+	}
+
+	var save func() error
+	if saveState {
 		save, err = state.PrepareSave(s.StatePath, st)
 		if err != nil {
-			return fmt.Errorf("persist source state: %w", err)
+			err = fmt.Errorf("persist source state: %w", err)
+			if errors.Is(err, state.ErrTooLarge) {
+				return s.sendRevocations(p, err)
+			}
+			return err
 		}
 	}
 
 	commitPrev := func() error {
 		if save != nil {
 			if err := save(); err != nil {
+				if !p.IsEmpty() {
+					s.unsavedState = &st
+					s.Reset()
+				}
 				return fmt.Errorf("persist source state: %w", err)
 			}
-			s.diskState = st
+			s.unsavedState = nil
+			s.baselineState = st
 			s.stateUsable = true
 		}
 		s.cookieKeys, s.storageKeys = cookieKeys, storageKeys
@@ -488,16 +576,19 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		if err := commitPrev(); err != nil {
 			return err
 		}
+		if omitted > 0 && (s.StatePath == "" || saveState) {
+			return fmt.Errorf("track browser upserts: %w", state.ErrTooLarge)
+		}
 		s.afterSync(false, 0, 0, 0)
 		return nil
 	}
-	raw, err := json.Marshal(p)
+
+	frame, err := s.sealPayload(p)
 	if err != nil {
 		return err
 	}
-	frame, err := s.Sealer.Seal(raw)
-	if err != nil {
-		return err
+	if err := transport.CheckFrameSize(len(frame)); err != nil {
+		return s.sendRevocations(p, err)
 	}
 	if err := transport.WriteFrame(s.Out, frame); err != nil {
 		return err
@@ -505,11 +596,42 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if err := commitPrev(); err != nil {
 		return err
 	}
-	s.afterSync(true, len(cookieDiff.Upserts), len(secretDiff.Upserts), len(storageDiff.Upserts))
+	s.reportPayload(p)
+	return nil
+}
+
+func (s *Syncer) sealPayload(p wire.Payload) ([]byte, error) {
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, err
+	}
+	return s.Sealer.Seal(raw)
+}
+
+// sendRevocations handles a batch that cannot fit on disk or on the wire.
+// Existing authority stays available for retry because no new baseline fits.
+func (s *Syncer) sendRevocations(p wire.Payload, reason error) error {
+	p.Cookies.Upserts, p.Secrets.Upserts, p.Storage.Upserts = nil, nil, nil
+	if p.IsEmpty() {
+		return reason
+	}
+	frame, err := s.sealPayload(p)
+	if err != nil {
+		return err
+	}
+	if err := transport.WriteFrame(s.Out, frame); err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "agentpantry: sent revocations only, retaining the prior baseline: %v\n", reason)
+	s.reportPayload(p)
+	return nil
+}
+
+func (s *Syncer) reportPayload(p wire.Payload) {
+	s.afterSync(true, len(p.Cookies.Upserts), len(p.Secrets.Upserts), len(p.Storage.Upserts))
 	if s.AfterPayload != nil {
 		s.AfterPayload(p)
 	}
-	return nil
 }
 
 func (s *Syncer) now() time.Time {
