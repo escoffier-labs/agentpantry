@@ -17,6 +17,10 @@ Agent Pantry is a Go CLI for syncing browser sessions and named secrets between 
 
 **Agent Pantry** is a better fit when you also need named secrets or a verifiable record of changes. For example, a team using KeePass or 1Password can select tagged entries and apply a separate secret-name policy. Optional signed receipts record counts and a digest so an operator can check the log without reading secret values. On macOS, Agent Pantry supports Firefox and CDP. It has no native Keychain reader. [Secret sources](docs/configuring-sources.md) · [Receipt verification](#record-a-receipt) · [Platform support](#platform-support)
 
+### Where BrigadeStack fits
+
+BrigadeStack helps coding agents hand off project work. If you want the next agent to know which tests passed or which files still need attention, use a BrigadeStack handoff. Agent Pantry handles the separate job of syncing the data your policies allow. If you use both projects, `brigade pantry doctor` checks the Agent Pantry installation and configuration. [BrigadeStack handoffs](https://github.com/escoffier-labs/brigadestack#quick-start-with-a-shared-handoff) · [Pantry health commands](https://github.com/escoffier-labs/brigadestack/blob/94c890888342bdd1100136e47c7c0f6c14328554/src/brigade/cli/pantry.py)
+
 ## Install
 
 ```bash
