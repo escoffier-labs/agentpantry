@@ -25,11 +25,12 @@ var chromeWarnOnce sync.Once
 // ChromeStore re-encrypts cookies with the sink's keyring key and writes them
 // into an existing Chrome-schema Cookies SQLite. Targets a not-running profile.
 type ChromeStore struct {
-	applyMu sync.Mutex // serializes each snapshot with its write transaction
-	db      *sql.DB
-	path    string
-	encrypt func(plaintext string) ([]byte, error)
-	cols    map[string]string // present column name -> upper-cased declared type
+	applyMu             sync.Mutex // serializes each snapshot with its write transaction
+	markerWarningActive bool       // guarded by applyMu
+	db                  *sql.DB
+	path                string
+	encrypt             func(plaintext string) ([]byte, error)
+	cols                map[string]string // present column name -> upper-cased declared type
 }
 
 // NewChromeStoreEnc opens an existing Chrome-schema Cookies SQLite and writes
@@ -245,14 +246,15 @@ func readBackupMarkerName(r io.Reader) string {
 // Cookies.bak.<UTC second> by hand has that shape and is treated as one of
 // the tool's. Age comes from the name, not the mtime, so a touched or
 // restored file cannot change which snapshots survive. Best effort: a failure
-// to list, record or remove never fails the write.
-func pruneCookieBackups(path, newBackup string) {
+// to list, record or remove never fails the write. The return value reports
+// whether a marker problem prevented pruning.
+func pruneCookieBackups(path, newBackup string) (markerBlocked bool) {
 	const keepNewest = 3 // besides the new snapshot and the first one
 	dir := filepath.Dir(path)
 	prefix := filepath.Base(path) + ".bak."
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return false
 	}
 
 	type backup struct {
@@ -279,7 +281,7 @@ func pruneCookieBackups(path, newBackup string) {
 		backups = append(backups, backup{name: entry.Name(), stamp: m[1], seq: seq, info: info})
 	}
 	if len(backups) == 0 {
-		return
+		return false
 	}
 	sort.Slice(backups, func(i, j int) bool {
 		if backups[i].stamp != backups[j].stamp {
@@ -295,10 +297,10 @@ func pruneCookieBackups(path, newBackup string) {
 	} else if os.IsNotExist(err) {
 		first = backups[0].name
 		if privfile.Write(markerPath, []byte(first+"\n")) != nil {
-			return // without the record, prune nothing rather than guess later
+			return true // without the record, prune nothing rather than guess later
 		}
 	} else {
-		return
+		return true
 	}
 
 	current := filepath.Base(newBackup)
@@ -312,8 +314,11 @@ func pruneCookieBackups(path, newBackup string) {
 		}
 	}
 	// Only a marker that names a listed regular snapshot can protect it.
-	if !firstListed || len(rest) <= keepNewest {
-		return
+	if !firstListed {
+		return true
+	}
+	if len(rest) <= keepNewest {
+		return false
 	}
 	for _, old := range rest[:len(rest)-keepNewest] {
 		candidate := filepath.Join(dir, old.name)
@@ -322,6 +327,7 @@ func pruneCookieBackups(path, newBackup string) {
 			_ = os.Remove(candidate)
 		}
 	}
+	return false
 }
 
 // stampTimestamps gives new rows real creation/access/update times. Apply's
@@ -350,7 +356,11 @@ func (s *ChromeStore) Apply(d cookie.Diff) error {
 	if err != nil {
 		return err
 	}
-	pruneCookieBackups(s.path, backup)
+	markerBlocked := pruneCookieBackups(s.path, backup)
+	if markerBlocked && !s.markerWarningActive {
+		fmt.Fprintln(os.Stderr, "agentpantry: backup pruning paused. Check the .agentpantry-first-backup marker beside the cookie database. Snapshots will accumulate until it names a verified backup.")
+	}
+	s.markerWarningActive = markerBlocked
 
 	tx, err := s.db.Begin()
 	if err != nil {

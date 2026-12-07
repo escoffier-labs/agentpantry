@@ -208,6 +208,8 @@ flowchart LR
 
 The `surfaces` list in the sink config selects destinations. `sidecar` is the default: a plaintext SQLite database holding the current cookie set. `chrome` re-encrypts cookies into a Chrome Cookies store that is not running. `secrets` writes one file per secret.
 
+The `chrome` surface keeps taking backups if it cannot verify which first snapshot to protect. It pauses pruning and warns on stderr. If backups start accumulating, check the file ending in `.agentpantry-first-backup` beside the database. Its contents should be the filename of the first snapshot you intend to keep.
+
 Source: `internal/sink/sink.go`, `internal/surface/sidecar.go`, `internal/surface/chromestore.go`, `internal/surface/secretdir.go`
 
 ### Write the native files tools already read

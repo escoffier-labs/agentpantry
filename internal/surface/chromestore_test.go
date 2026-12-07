@@ -634,7 +634,9 @@ func TestPruneCookieBackupsOrdersByNameNotMtime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pruneCookieBackups(path, filepath.Join(dir, names[len(names)-1]))
+	if pruneCookieBackups(path, filepath.Join(dir, names[len(names)-1])) {
+		t.Fatal("unexpected marker warning after initialization")
+	}
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -738,7 +740,9 @@ func TestPruneCookieBackupsPreservesSnapshotsWhenMarkerIsUnusable(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			path, backups := backupPruningFixture(t)
 			tc.plant(t, path+firstBackupMarker)
-			pruneCookieBackups(path, backups[len(backups)-1])
+			if !pruneCookieBackups(path, backups[len(backups)-1]) {
+				t.Fatal("expected a marker warning while backups are retained")
+			}
 			assertBackupFixturesRemain(t, backups)
 		})
 	}
