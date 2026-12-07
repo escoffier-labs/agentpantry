@@ -365,13 +365,16 @@ process groups. Windows tests require a Windows runner for execution.
 Session salt, HKDF keys, replay counters, deny-wins policies, 0600 secret files
 and the sink's dual-key rotation window are unchanged.
 
-## Persistent secret deletion baseline
+## Persistent source deletion baselines
 
 Source deletion state is specific to one config. `a.toml.state.json` and
 `b.toml.state.json` remain separate even when the configs share a directory.
-The 0600 JSON contains names, deletion expiry times and identity metadata.
-Secret values and PSK bytes are never persisted there. Names can reveal which
-credentials are configured, so the file remains trusted local metadata.
+The 0600 JSON contains sync status, identity metadata, exported secret names,
+and secret deletion expiry times. It also contains exported cookie host/name/path
+keys and exported localStorage origin/key-name pairs so the source can delete
+those entries after a reconnect or restart. The file contains no entry values
+or PSK bytes. Names and browser keys can reveal which credentials and sites
+are configured, so the file remains trusted local metadata.
 
 Both the state filename and bound config identity use the fully resolved real
 config path. The source resolves it before loading the config, follows symlinks
@@ -383,12 +386,20 @@ The binding includes resolved config path, hostname, receipt identity and
 configured sink peer. The PSK is deliberately excluded. Transport key rotation
 must preserve revocations pending for the same source and destination. No PSK
 fingerprint is stored, avoiding an offline candidate-key oracle. Old fingerprint
-fields are ignored and disappear after the next successful state commit. Any mismatch discards both exported names and tombstones as a
-delete baseline. It logs once per source process and rewrites the file only after the next
+fields are ignored and disappear after the next successful state commit. Any
+mismatch invalidates the file's secret and browser deletion baselines. It logs
+once per source process and rewrites the file only after the next
 successful secret commit. Missing, corrupt, legacy and mismatched state cannot
 authorize baseline deletes. Loading reads at most 4 MiB plus one overflow byte.
-Larger state is invalid and cannot supply a baseline. Saves also enforce 4 MiB. The old shared `state.json` is read only for status
-display and is never migrated as deletion authority.
+Larger state is invalid and cannot supply a baseline. The source reserves
+space for existing browser keys and the candidate secret metadata before
+admitting new browser keys within the same 4 MiB limit. It omits new entries
+that do not fit and defers absence-based deletion for affected cookie hosts
+or storage origins. Other pending revocations can still proceed. If the
+remaining metadata exceeds the state limit, or the whole frame exceeds the
+transport limit, the source can send a delete-only frame and retain the prior
+baseline for retry. The old shared `state.json` is read only for status display
+and is never migrated as deletion authority.
 
 The source holds an exclusive nonblocking advisory lock on a sibling `.lock`
 file before reading any baseline. Windows checks existing lock-file ownership
@@ -407,17 +418,39 @@ restarts. Reader errors, cross-source collisions and the 1Password
 empty-selection error suppress the entire secret diff, including tombstone
 replays.
 
-Every successful delete send records a names-only tombstone expiring 7 days
-after its first send. Full resends on reconnect or restart replay unexpired
-tombstones, and repeated sink deletes are idempotent. Tombstones are capped at
+The browser baseline survives incomplete observations and can authorize a
+delete after a later complete observation of absence. Zero configured storage
+readers provide no observation of absence. Domain policy denial can revoke a
+tracked entry in either case. A failed stream write leaves prior keys in the
+baseline. A successful delete write followed by a state commit removes the
+corresponding keys. The bounded tombstone replay described below applies to
+secret names.
+
+When the source saves a secret deletion, it records a names-only tombstone
+expiring 7 days after the send that created it. Full resends on reconnect or
+restart replay unexpired tombstones. Tombstones are capped at
 1,000 entries. On overflow the oldest first-send deadlines are dropped, with a
 warning naming the count. Those evicted names lose their remaining retry window. Replays keep the original
-expiry. Reappearing permitted names clear their tombstones. A failed send does
-not commit names or tombstones. A failed state write is reported and leaves the
-in-memory baseline uncommitted.
+expiry. Reappearing permitted names clear their tombstones.
 
-The protocol has no sink acknowledgement. Tombstones provide a bounded retry
-window when the sink crashes between stream write and apply. Deletes lost
-without a reconnect or restart during that window may need operator cleanup.
-State binding, writer exclusion and tombstones preserve session salt, replay
-protection, deny-wins policy, secret-file permissions and dual-key rotation.
+The source promotes new keys only after the complete length prefix and sealed
+payload have been written without a stream error. A short write leaves an
+incomplete frame. A write error can also be ambiguous if the full frame
+reached the sink before the error, so the source grants no new deletion
+authority on any write error. The source reports a state save failure after
+a complete stream write and retains the new metadata in memory under the
+same writer lease and binding. It uses that metadata on reconnect and can
+persist it or its successor on a later cycle.
+
+The protocol has no sink acknowledgement. A successful stream write
+establishes that the local writer accepted the full frame. The sink can still
+fail before applying it, so the source cannot prove ownership of a same-key
+sink entry from the write alone. If the source exits or crashes after a write
+and before the new baseline reaches disk, or an ambiguous write error follows
+sink apply, newly applied entries may lack a source record for later
+revocation. Recording new authority before writing would let an unsent upsert
+authorize deletion of an independent same-key sink entry. These cases can
+require operator cleanup. Secret tombstones provide a bounded retry window for
+lost deletes on reconnect or restart. State binding, writer exclusion and
+tombstones preserve session salt, replay protection, deny-wins policy,
+secret-file permissions and dual-key rotation.

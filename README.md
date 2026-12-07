@@ -134,7 +134,9 @@ Source: `internal/policy/names.go`
 
 ### Send only the difference
 
-The source diffs each snapshot against the last one it sent, so only changes move. If a secrets or `localStorage` source cannot be read in a cycle, the sink keeps what it has instead of receiving deletes. A reconnect resends full state.
+The source diffs each snapshot against the last one it sent, so only changes move. An unreadable cookie row defers deletion of that slot. A missing `localStorage` item is eligible for deletion after at least one storage reader is configured and all configured storage readers fully observe its origin. A closed tab, a failed capture, or a capture cap can defer deletion until a complete read. Domain policy can still remove previously synced entries after a partial capture or when storage readers are removed.
+
+The source omits new browser entries whose keys exceed the remaining space in its 4 MiB state file. It retains prior keys for affected hosts or origins and still sends pending revocations. The bound state file preserves saved keys across restarts. If a frame write succeeds and the state save fails, the running source retains the metadata across reconnects. A reconnect resends current readable entries that fit. See [persistent source deletion baselines](docs/threat-model.md#persistent-source-deletion-baselines) for the limits of recovery without a sink acknowledgement.
 
 Source: `internal/cookie/diff.go`, `internal/secret/diff.go`, `internal/webstorage/diff.go`
 

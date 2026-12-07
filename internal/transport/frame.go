@@ -12,19 +12,36 @@ import (
 // realistic cookie/secret diff while keeping that exposure small.
 const maxFrame = 8 << 20 // 8 MiB
 
+// CheckFrameSize reports whether a sealed payload fits in one frame.
+func CheckFrameSize(size int) error {
+	if size > maxFrame {
+		return fmt.Errorf("frame size %d exceeds max %d", size, maxFrame)
+	}
+	return nil
+}
+
 // WriteFrame writes a uint32 big-endian length prefix then the payload.
 func WriteFrame(w io.Writer, payload []byte) error {
-	if len(payload) > maxFrame {
-		return fmt.Errorf("frame size %d exceeds max %d", len(payload), maxFrame)
+	if err := CheckFrameSize(len(payload)); err != nil {
+		return err
 	}
 	n := uint32(len(payload)) // #nosec G115 -- len is bounded by maxFrame well below uint32 max.
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], n)
-	if _, err := w.Write(hdr[:]); err != nil {
+	if n, err := w.Write(hdr[:]); err != nil {
 		return err
+	} else if n != len(hdr) {
+		return io.ErrShortWrite
 	}
-	_, err := w.Write(payload)
-	return err
+	if n, err := w.Write(payload); err != nil {
+		if n == len(payload) {
+			return fmt.Errorf("complete frame write reported an error, delivery uncertain: %w", err)
+		}
+		return err
+	} else if n != len(payload) {
+		return io.ErrShortWrite
+	}
+	return nil
 }
 
 // ReadFrame reads one length-prefixed payload.
