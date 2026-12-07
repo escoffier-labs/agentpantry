@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -64,7 +65,7 @@ type Syncer struct {
 	Sealer       *transport.Sealer
 	Out          io.Writer
 
-	// StatePath is config-specific status and deletion metadata. Secret values are never persisted.
+	// StatePath is config-specific status and deletion metadata without values.
 	StatePath             string
 	Binding               state.Binding
 	stateLock             *state.Lock
@@ -86,6 +87,8 @@ type Syncer struct {
 	baselineNames  []string
 	diskState      state.State
 	stateUsable    bool
+	cookieKeys     []string
+	storageKeys    []string
 
 	prev        cookie.Snapshot
 	prevSecrets secret.Snapshot
@@ -133,6 +136,8 @@ func (s *Syncer) Close() error {
 	}
 	err := s.stateLock.Close()
 	s.stateLock = nil
+	s.cookieKeys = nil
+	s.storageKeys = nil
 	s.Reset()
 	return err
 }
@@ -169,6 +174,8 @@ func (s *Syncer) loadBaseline() {
 	}
 	s.diskState = st
 	s.baselineNames = append([]string(nil), st.ExportedSecrets...)
+	s.cookieKeys = st.ExportedCookieKeys
+	s.storageKeys = st.ExportedStorageKeys
 }
 
 // Backoff returns a capped exponential delay for reconnect attempt n (0-based):
@@ -232,6 +239,31 @@ func secretCollisions(perReader [][]secret.Secret, kinds []string) []string {
 	return out
 }
 
+// reconcileBrowserKeys keeps delivered slots until a complete observation or
+// policy change permits deletion. A deferred slot can retain a same-session
+// comparison value, which never enters the state file or survives Reset.
+func reconcileBrowserKeys[T any](delivered []string, current, previous map[string]T, canDelete func(string) bool) (keys, deletes []string) {
+	for key := range current {
+		keys = append(keys, key)
+	}
+	for _, key := range delivered {
+		if _, observed := current[key]; observed {
+			continue
+		}
+		if canDelete(key) {
+			deletes = append(deletes, key)
+			continue
+		}
+		keys = append(keys, key)
+		if old, sent := previous[key]; sent {
+			current[key] = old
+		}
+	}
+	slices.Sort(keys)
+	slices.Sort(deletes)
+	return slices.Compact(keys), slices.Compact(deletes)
+}
+
 // SyncOnce performs a single read-diff-send cycle.
 func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if err := s.OpenState(); err != nil {
@@ -262,14 +294,13 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		}
 	}
 	curCookies := cookie.NewSnapshot(allCookies)
-	for key := range unreadable {
-		if old, wasSynced := s.prev.Cookies[key]; wasSynced && s.Policy.Permit(old.Host) {
-			if _, read := curCookies.Cookies[key]; !read {
-				curCookies.Cookies[key] = old
-			}
-		}
-	}
+	cookieKeys, cookieDeletes := reconcileBrowserKeys(s.cookieKeys, curCookies.Cookies, s.prev.Cookies, func(key string) bool {
+		host, _, _ := strings.Cut(key, "\x00")
+		_, skipped := unreadable[key]
+		return !skipped || !s.Policy.Permit(host)
+	})
 	cookieDiff := curCookies.DiffFrom(s.prev)
+	cookieDiff.Deletes = cookieDeletes
 
 	var allSecrets []secret.Secret
 	perReader := make([][]secret.Secret, 0, len(s.Secrets))
@@ -334,108 +365,111 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 		secretsCommitted = true
 	}
 
-	var storageDiff webstorage.Diff
-	storageCommitted := false
-	var curStorage webstorage.Snapshot
-	if len(s.Storage) > 0 {
-		var allItems []webstorage.Item
-		var coverage []map[string]struct{}
-		storageUnavailable := false
-		for _, r := range s.Storage {
-			var items []webstorage.Item
-			var err error
-			if reader, ok := r.(storageReaderWithCoverage); ok {
-				var origins map[string]struct{}
-				items, origins, err = reader.ReadStorageWithCoverage(ctx)
-				coverage = append(coverage, origins)
-			} else {
-				items, err = r.ReadStorage(ctx)
-			}
-			if err != nil {
-				storageUnavailable = true
-				break
-			}
-			allItems = append(allItems, items...)
-		}
-		if storageUnavailable {
-			// Mirror the secrets policy: a transient capture failure leaves the
-			// already-synced localStorage on the sink untouched this cycle
-			// instead of emitting deletes for everything.
-			fmt.Fprintln(os.Stderr, "agentpantry: localStorage source unavailable this cycle, leaving synced storage untouched")
+	var allItems []webstorage.Item
+	var coverage []map[string]struct{}
+	storageComplete := len(s.Storage) > 0
+	for _, r := range s.Storage {
+		var items []webstorage.Item
+		var err error
+		if reader, ok := r.(storageReaderWithCoverage); ok {
+			var origins map[string]struct{}
+			items, origins, err = reader.ReadStorageWithCoverage(ctx)
+			coverage = append(coverage, origins)
 		} else {
-			permitted := allItems[:0]
-			for _, it := range allItems {
-				if host, ok := webstorage.OriginHost(it.Origin); ok && s.Policy.Permit(host) {
-					permitted = append(permitted, it)
-				}
+			items, err = r.ReadStorage(ctx)
+		}
+		if err != nil {
+			storageComplete = false
+			allItems = nil
+			fmt.Fprintln(os.Stderr, "agentpantry: localStorage source unavailable this cycle")
+			break
+		}
+		allItems = append(allItems, items...)
+	}
+	permitted := allItems[:0]
+	for _, it := range allItems {
+		if host, ok := webstorage.OriginHost(it.Origin); ok && s.Policy.Permit(host) {
+			permitted = append(permitted, it)
+		}
+	}
+	curStorage := webstorage.NewSnapshot(permitted)
+	storageKeys, storageDeletes := reconcileBrowserKeys(s.storageKeys, curStorage.Items, s.prevStorage.Items, func(key string) bool {
+		origin, _, _ := strings.Cut(key, "\x00")
+		if host, ok := webstorage.OriginHost(origin); !ok || !s.Policy.Permit(host) {
+			return true
+		}
+		if !storageComplete {
+			return false
+		}
+		// Any contributing reader without coverage can still hold the item.
+		for _, origins := range coverage {
+			if _, complete := origins[origin]; !complete {
+				return false
 			}
-			curStorage = webstorage.NewSnapshot(permitted)
-			// An omitted item might still exist in any contributing reader.
-			// Keep its last sent entry until every reader covers the origin.
-			for key, old := range s.prevStorage.Items {
-				if _, read := curStorage.Items[key]; read {
-					continue
-				}
-				if host, ok := webstorage.OriginHost(old.Origin); !ok || !s.Policy.Permit(host) {
-					continue
-				}
-				for _, origins := range coverage {
-					if _, complete := origins[old.Origin]; !complete {
-						curStorage.Items[key] = old
-						break
-					}
-				}
+		}
+		return true
+	})
+	storageDiff := curStorage.DiffFrom(s.prevStorage)
+	storageDiff.Deletes = storageDeletes
+
+	p := wire.Payload{Cookies: cookieDiff, Secrets: secretDiff, Storage: storageDiff}
+	st := s.diskState
+	st.ExportedCookieKeys = cookieKeys
+	st.ExportedStorageKeys = storageKeys
+	droppedTombstones := 0
+	now := s.now().Unix()
+	st.LastSyncUnix = now
+	if !p.IsEmpty() {
+		st.LastSentUnix = now
+		st.Cookies = len(cookieDiff.Upserts)
+		st.Secrets = len(secretDiff.Upserts)
+		st.Storage = len(storageDiff.Upserts)
+	}
+	if secretsCommitted {
+		tombs := map[string]state.Tombstone{}
+		for _, tomb := range st.Tombstones {
+			if _, present := curSecrets.Secrets[tomb.Name]; !present && tomb.ExpiresUnix > now {
+				tombs[tomb.Name] = tomb
 			}
-			storageDiff = curStorage.DiffFrom(s.prevStorage)
-			storageCommitted = true
+		}
+		for _, name := range newDeletes {
+			if _, exists := tombs[name]; !exists {
+				tombs[name] = state.Tombstone{Name: name, ExpiresUnix: now + int64(state.TombstoneTTL/time.Second)}
+			}
+		}
+		st.Tombstones = nil
+		for _, tomb := range tombs {
+			st.Tombstones = append(st.Tombstones, tomb)
+		}
+		st.Tombstones, droppedTombstones = state.CapTombstones(st.Tombstones)
+		st.ExportedSecrets = make([]string, 0, len(curSecrets.Secrets))
+		for name := range curSecrets.Secrets {
+			st.ExportedSecrets = append(st.ExportedSecrets, name)
+		}
+		sort.Strings(st.ExportedSecrets)
+	}
+	// An invalid state file is replaced only after a fully successful secret
+	// read. Check the size before sending and publish the state after writing.
+	var save func() error
+	if s.StatePath != "" && (s.stateUsable || secretsCommitted) {
+		binding := s.Binding
+		st.Binding = &binding
+		var err error
+		save, err = state.PrepareSave(s.StatePath, st)
+		if err != nil {
+			return fmt.Errorf("persist source state: %w", err)
 		}
 	}
 
-	commitPrev := func(sent bool) error {
-		st := s.diskState
-		droppedTombstones := 0
-		now := s.now().Unix()
-		st.LastSyncUnix = now
-		if sent {
-			st.LastSentUnix = now
-			st.Cookies = len(cookieDiff.Upserts)
-			st.Secrets = len(secretDiff.Upserts)
-			st.Storage = len(storageDiff.Upserts)
-		}
-		if secretsCommitted {
-			binding := s.Binding
-			st.Binding = &binding
-			tombs := map[string]state.Tombstone{}
-			for _, tomb := range st.Tombstones {
-				if _, present := curSecrets.Secrets[tomb.Name]; !present && tomb.ExpiresUnix > now {
-					tombs[tomb.Name] = tomb
-				}
-			}
-			for _, name := range newDeletes {
-				if _, exists := tombs[name]; !exists {
-					tombs[name] = state.Tombstone{Name: name, ExpiresUnix: now + int64(state.TombstoneTTL/time.Second)}
-				}
-			}
-			st.Tombstones = nil
-			for _, tomb := range tombs {
-				st.Tombstones = append(st.Tombstones, tomb)
-			}
-			st.Tombstones, droppedTombstones = state.CapTombstones(st.Tombstones)
-			st.ExportedSecrets = make([]string, 0, len(curSecrets.Secrets))
-			for name := range curSecrets.Secrets {
-				st.ExportedSecrets = append(st.ExportedSecrets, name)
-			}
-			sort.Strings(st.ExportedSecrets)
-		}
-		// An invalid state file is replaced only after a fully successful secret
-		// read. A non-empty payload must already have been written successfully.
-		if s.StatePath != "" && (s.stateUsable || secretsCommitted) {
-			if err := state.Save(s.StatePath, st); err != nil {
+	commitPrev := func() error {
+		if save != nil {
+			if err := save(); err != nil {
 				return fmt.Errorf("persist source state: %w", err)
 			}
 			s.diskState = st
 			s.stateUsable = true
 		}
+		s.cookieKeys, s.storageKeys = cookieKeys, storageKeys
 		state.WarnDroppedTombstones(droppedTombstones)
 		s.prev = curCookies
 		if secretsCommitted {
@@ -443,15 +477,12 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 			s.baselineNames = nil
 			s.fullResend = false
 		}
-		if storageCommitted {
-			s.prevStorage = curStorage
-		}
+		s.prevStorage = curStorage
 		return nil
 	}
 
-	p := wire.Payload{Cookies: cookieDiff, Secrets: secretDiff, Storage: storageDiff}
 	if p.IsEmpty() {
-		if err := commitPrev(false); err != nil {
+		if err := commitPrev(); err != nil {
 			return err
 		}
 		s.afterSync(false, 0, 0, 0)
@@ -468,7 +499,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	if err := transport.WriteFrame(s.Out, frame); err != nil {
 		return err
 	}
-	if err := commitPrev(true); err != nil {
+	if err := commitPrev(); err != nil {
 		return err
 	}
 	s.afterSync(true, len(cookieDiff.Upserts), len(secretDiff.Upserts), len(storageDiff.Upserts))

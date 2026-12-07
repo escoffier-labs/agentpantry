@@ -140,9 +140,13 @@ from its former path.
 
 Each resolved config has its own state file: `profiles/a.toml` uses
 `profiles/a.toml.state.json` and `profiles/b.toml` uses
-`profiles/b.toml.state.json`. Files contain sorted exported names and recent
-deletion tombstones, never secret values. They are written atomically with mode
-0600. Keep the same config path and state file when restarting a source.
+`profiles/b.toml.state.json`. Files contain status counters, timestamps, the
+identity binding, exported secret names, recent secret deletion tombstones,
+and keys for exported browser entries awaiting resolution. A cookie key contains
+its host, name, and path. A localStorage key contains its exact origin and key
+name. Cookie, localStorage, and secret values are absent from the file. The
+source writes it atomically with mode 0600. Keep the same config path and state
+file when restarting a source.
 
 The baseline is bound to the resolved config path, hostname, receipt identity
 (or its hostname default) and configured sink peer. The PSK is not part of the
@@ -159,6 +163,14 @@ reconnects. A second process fails immediately. The empty lock file can remain
 after exit. Do not unlink it while a source may be running. Windows validates
 the owner and existing DACL, permitting only the current user, SYSTEM and
 Administrators. A pre-existing broader ACL is rejected.
+
+The browser deletion baseline includes keys from successful sends until a
+delete is sent. An unreadable cookie slot stays in the baseline. An omitted
+localStorage key stays in the baseline while any configured storage reader
+lacks full coverage of its origin. A later complete observation of absence or
+a domain policy denial can delete a tracked entry after reconnect or restart.
+Failed stream writes leave the baseline available for retry. Older matching
+state files start with an empty browser baseline and fill it on future sends.
 
 After a successful secret read and stream write, the source records the names
 it exported. On restart or reconnect, those names form a deletion baseline while
@@ -178,7 +190,8 @@ repeated deletes idempotently. The protocol has no sink acknowledgement, so a
 restart or reconnect within this window is needed to retry a delete lost before
 application.
 
-State reads are capped at 4 MiB. A larger file is invalid and supplies no
+State reads and writes are capped at 4 MiB. A sync that would exceed the cap
+fails before sending its frame. A larger file is invalid and supplies no
 deletion baseline. A missing state file is a clean first run. An unreadable or corrupt file warns
 and supplies no baseline. It is rewritten only after a fully successful secret
 read and any required stream write. State-write failures are sync errors.

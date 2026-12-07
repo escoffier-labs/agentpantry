@@ -363,13 +363,16 @@ process groups. Windows tests require a Windows runner for execution.
 Session salt, HKDF keys, replay counters, deny-wins policies, 0600 secret files
 and the sink's dual-key rotation window are unchanged.
 
-## Persistent secret deletion baseline
+## Persistent source deletion baselines
 
 Source deletion state is specific to one config. `a.toml.state.json` and
 `b.toml.state.json` remain separate even when the configs share a directory.
-The 0600 JSON contains names, deletion expiry times and identity metadata.
-Secret values and PSK bytes are never persisted there. Names can reveal which
-credentials are configured, so the file remains trusted local metadata.
+The 0600 JSON contains sync status, identity metadata, exported secret names,
+and secret deletion expiry times. It also contains exported cookie host/name/path
+keys and exported localStorage origin/key-name pairs so the source can delete
+those entries after a reconnect or restart. The file contains no entry values
+or PSK bytes. Names and browser keys can reveal which credentials and sites
+are configured, so the file remains trusted local metadata.
 
 Both the state filename and bound config identity use the fully resolved real
 config path. The source resolves it before loading the config, follows symlinks
@@ -381,11 +384,13 @@ The binding includes resolved config path, hostname, receipt identity and
 configured sink peer. The PSK is deliberately excluded. Transport key rotation
 must preserve revocations pending for the same source and destination. No PSK
 fingerprint is stored, avoiding an offline candidate-key oracle. Old fingerprint
-fields are ignored and disappear after the next successful state commit. Any mismatch discards both exported names and tombstones as a
-delete baseline. It logs once per source process and rewrites the file only after the next
+fields are ignored and disappear after the next successful state commit. Any
+mismatch invalidates the file's secret and browser deletion baselines. It logs
+once per source process and rewrites the file only after the next
 successful secret commit. Missing, corrupt, legacy and mismatched state cannot
 authorize baseline deletes. Loading reads at most 4 MiB plus one overflow byte.
-Larger state is invalid and cannot supply a baseline. Saves also enforce 4 MiB. The old shared `state.json` is read only for status
+Larger state is invalid and cannot supply a baseline. The source checks the
+same limit on prepared state before writing a frame. The old shared `state.json` is read only for status
 display and is never migrated as deletion authority.
 
 The source holds an exclusive nonblocking advisory lock on a sibling `.lock`
@@ -404,6 +409,13 @@ secret source or untagging entries therefore revokes their sink values across
 restarts. Reader errors, cross-source collisions and the 1Password
 empty-selection error suppress the entire secret diff, including tombstone
 replays.
+
+The browser baseline survives incomplete observations and can authorize a
+delete after a later complete observation of absence. Domain policy denial
+can revoke a tracked entry during an incomplete observation. A failed stream
+write leaves its keys in the baseline. After a successful delete write, the
+source removes the corresponding keys. The bounded tombstone replay described
+below applies to secret names.
 
 Every successful delete send records a names-only tombstone expiring 7 days
 after its first send. Full resends on reconnect or restart replay unexpired

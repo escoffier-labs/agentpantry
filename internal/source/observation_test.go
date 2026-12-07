@@ -1,10 +1,14 @@
 package source
 
 import (
+	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -15,6 +19,7 @@ import (
 
 	"github.com/escoffier-labs/agentpantry/internal/cdpvault"
 	"github.com/escoffier-labs/agentpantry/internal/cookie"
+	"github.com/escoffier-labs/agentpantry/internal/state"
 	"github.com/escoffier-labs/agentpantry/internal/vault"
 	"github.com/escoffier-labs/agentpantry/internal/webstorage"
 	"github.com/escoffier-labs/agentpantry/internal/wire"
@@ -171,5 +176,169 @@ func TestIncompleteStorageObservation(t *testing.T) {
 				t.Error("complete empty observation did not delete the retained item")
 			}
 		})
+	}
+}
+
+type partialCookieReader struct {
+	cookies    []cookie.Cookie
+	unreadable map[string]struct{}
+}
+
+func (r *partialCookieReader) ReadCookies(context.Context) ([]cookie.Cookie, error) {
+	return r.cookies, nil
+}
+
+func (r *partialCookieReader) ReadCookiesWithUnreadable(context.Context) ([]cookie.Cookie, map[string]struct{}, error) {
+	return r.cookies, r.unreadable, nil
+}
+
+type partialStorageReader struct {
+	staticStorage
+	coverage map[string]struct{}
+}
+
+func (r *partialStorageReader) ReadStorageWithCoverage(context.Context) ([]webstorage.Item, map[string]struct{}, error) {
+	return r.items, r.coverage, r.err
+}
+
+func TestBrowserDeletionBaseline(t *testing.T) {
+	for _, mode := range []string{"reconnect", "restart", "restart_before_partial", "failed_delete", "deny"} {
+		t.Run(mode, func(t *testing.T) {
+			const origin = "https://github.com"
+			const coveredOrigin = "https://sub.github.com"
+			const value = "private-browser-value-fixture"
+			keepCookie := cookie.Cookie{Host: "github.com", Name: "keep", Path: "/", Value: value}
+			goneCookie := cookie.Cookie{Host: "github.com", Name: "gone", Path: "/", Value: value}
+			keepItem := webstorage.Item{Origin: origin, Key: "keep", Value: value}
+			goneItem := webstorage.Item{Origin: coveredOrigin, Key: "gone", Value: value}
+			keepCookieKey, keepItemKey := cookie.Key(keepCookie), webstorage.Key(keepItem)
+			cookies := &partialCookieReader{cookies: []cookie.Cookie{keepCookie, goneCookie}}
+			storage := &partialStorageReader{staticStorage: staticStorage{items: []webstorage.Item{keepItem, goneItem}}}
+			otherCookies := &partialCookieReader{}
+			otherStorage := &partialStorageReader{}
+			path := filepath.Join(t.TempDir(), "state.json")
+			binding := testBinding(t, path)
+			// Matching state written before browser deletion keys were added.
+			if err := state.Save(path, state.State{Binding: &binding}); err != nil {
+				t.Fatal(err)
+			}
+			var payloads []wire.Payload
+			newSyncer := func() *Syncer {
+				s := newStorageSyncer(t, storage, new([]int))
+				s.StatePath, s.Binding = path, binding
+				s.Vaults = []CookieReader{cookies, otherCookies}
+				s.Storage = []StorageReader{storage, otherStorage, &staticStorage{}}
+				s.AfterPayload = func(p wire.Payload) { payloads = append(payloads, p) }
+				t.Cleanup(func() { _ = s.Close() })
+				return s
+			}
+			s := newSyncer()
+			sync := func() {
+				t.Helper()
+				if err := s.SyncOnce(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			restart := func() {
+				t.Helper()
+				if err := s.Close(); err != nil {
+					t.Fatal(err)
+				}
+				s = newSyncer()
+			}
+			assertDeletes := func(cookies, items []string) {
+				t.Helper()
+				if len(payloads) != 1 {
+					t.Fatalf("got %d frames, want one delete frame", len(payloads))
+				}
+				p := payloads[0]
+				if len(p.Cookies.Upserts)+len(p.Storage.Upserts) != 0 || !slices.Equal(p.Cookies.Deletes, cookies) || !slices.Equal(p.Storage.Deletes, items) {
+					t.Fatalf("got cookie deletes %q and storage deletes %q, want %q and %q, with no upserts", p.Cookies.Deletes, p.Storage.Deletes, cookies, items)
+				}
+				payloads = nil
+			}
+
+			sync()
+			if len(payloads) != 1 || len(payloads[0].Cookies.Upserts) != 2 || len(payloads[0].Storage.Upserts) != 2 {
+				t.Fatal("initial sync did not upsert the fixtures")
+			}
+			payloads = nil
+			if mode == "restart_before_partial" {
+				restart()
+			}
+			cookies.cookies = nil
+			otherCookies.unreadable = map[string]struct{}{
+				keepCookieKey: {},
+				cookie.Key(cookie.Cookie{Host: "github.com", Name: "never-exported", Path: "/"}): {},
+			}
+			storage.items = nil
+			storage.coverage = map[string]struct{}{origin: {}, coveredOrigin: {}}
+			otherStorage.coverage = map[string]struct{}{coveredOrigin: {}}
+			sync()
+			assertDeletes([]string{cookie.Key(goneCookie)}, []string{webstorage.Key(goneItem)})
+
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), value) {
+				t.Fatal("source state contains a browser value")
+			}
+			var persisted state.State
+			if err := json.Unmarshal(raw, &persisted); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(persisted.ExportedCookieKeys, []string{keepCookieKey}) || !slices.Equal(persisted.ExportedStorageKeys, []string{keepItemKey}) {
+				t.Fatal("state should contain only the delivered, unresolved deletion keys")
+			}
+			switch mode {
+			case "restart":
+				restart()
+			default:
+				s.Reset()
+			}
+			sync()
+			if len(payloads) != 0 {
+				t.Fatal("incomplete observation after reconnect emitted a payload")
+			}
+
+			if mode == "deny" {
+				s.Policy.Deny = []string{"github.com"}
+			} else {
+				otherCookies.unreadable = nil
+				otherStorage.coverage = storage.coverage
+			}
+			if mode == "failed_delete" {
+				out := s.Out
+				failure := errors.New("fixture write failure")
+				s.Out = errWriter{err: failure}
+				if err := s.SyncOnce(t.Context()); !errors.Is(err, failure) {
+					t.Fatalf("got %v, want failed stream write", err)
+				}
+				s.Out = out
+				restart()
+			}
+			sync()
+			assertDeletes([]string{keepCookieKey}, []string{keepItemKey})
+			sync()
+			if len(payloads) != 0 {
+				t.Fatal("committed deletions were repeated")
+			}
+		})
+	}
+}
+
+func TestOversizedBrowserBaselineBlocksSend(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	storage := &staticStorage{items: []webstorage.Item{{Origin: "https://github.com", Key: strings.Repeat("k", state.MaxStateBytes)}}}
+	var sent []int
+	s := newStorageSyncer(t, storage, &sent)
+	s.StatePath, s.Binding = path, testBinding(t, path)
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.SyncOnce(t.Context()); err == nil || !strings.Contains(err.Error(), "source state exceeds 4 MiB limit") {
+		t.Fatalf("expected the state size limit, got %v", err)
+	}
+	if s.Out.(*bytes.Buffer).Len() != 0 {
+		t.Fatal("oversized state reached the stream")
 	}
 }
