@@ -3,6 +3,7 @@ package surface
 import (
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -24,11 +25,12 @@ var chromeWarnOnce sync.Once
 // ChromeStore re-encrypts cookies with the sink's keyring key and writes them
 // into an existing Chrome-schema Cookies SQLite. Targets a not-running profile.
 type ChromeStore struct {
-	applyMu sync.Mutex // serializes each snapshot with its write transaction
-	db      *sql.DB
-	path    string
-	encrypt func(plaintext string) ([]byte, error)
-	cols    map[string]string // present column name -> upper-cased declared type
+	applyMu             sync.Mutex // serializes each snapshot with its write transaction
+	markerWarningActive bool       // guarded by applyMu
+	db                  *sql.DB
+	path                string
+	encrypt             func(plaintext string) ([]byte, error)
+	cols                map[string]string // present column name -> upper-cased declared type
 }
 
 // NewChromeStoreEnc opens an existing Chrome-schema Cookies SQLite and writes
@@ -189,6 +191,44 @@ var cookieBackupName = regexp.MustCompile(`^(\d{8}T\d{6}Z)(?:\.([1-9]\d?))?$`)
 // the first one taken. Its name is not a snapshot name, so it is never pruned.
 const firstBackupMarker = ".agentpantry-first-backup"
 
+const maxFirstBackupMarker = 512
+
+func readFirstBackupMarker(path string, before os.FileInfo) string {
+	if !regularBackupMarker(before) || before.Size() > maxFirstBackupMarker {
+		return ""
+	}
+	f, err := openBackupMarker(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	opened, err := f.Stat()
+	if err != nil || !regularBackupMarker(opened) || !sameBackupMarker(before, opened) {
+		return ""
+	}
+	name := readBackupMarkerName(f)
+	after, err := statBackupMarker(path)
+	if err != nil || !regularBackupMarker(after) || !sameBackupMarker(opened, after) {
+		return ""
+	}
+	return name
+}
+
+func sameBackupMarker(a, b os.FileInfo) bool {
+	return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+
+func readBackupMarkerName(r io.Reader) string {
+	// Read one extra byte to detect growth instead of accepting a truncated
+	// record whose prefix happens to name a listed backup.
+	raw, err := io.ReadAll(io.LimitReader(r, maxFirstBackupMarker+1))
+	if err != nil || len(raw) > maxFirstBackupMarker {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
 // pruneCookieBackups bounds the snapshots backupCookiesDB leaves beside path.
 // It keeps the snapshot this call just made, the first snapshot ever taken,
 // which holds the profile as it was before this tool wrote to it, and the
@@ -198,21 +238,23 @@ const firstBackupMarker = ".agentpantry-first-backup"
 // "<base>.agentpantry-first-backup", not by its place in the ordering: a clock that steps
 // backwards produces snapshots that sort before it. When the record does not
 // exist yet (first write, or snapshots left by an earlier version) the oldest
-// snapshot by name is recorded.
+// snapshot by name is recorded. An unusable record or one that does not name
+// a listed snapshot stops pruning.
 //
 // Only names in the exact shape this package writes are considered, so a
 // manual copy such as Cookies.bak.orig is never touched. A copy named
 // Cookies.bak.<UTC second> by hand has that shape and is treated as one of
 // the tool's. Age comes from the name, not the mtime, so a touched or
 // restored file cannot change which snapshots survive. Best effort: a failure
-// to list, record or remove never fails the write.
-func pruneCookieBackups(path, newBackup string) {
+// to list, record or remove never fails the write. The return value reports
+// whether a marker problem prevented pruning.
+func pruneCookieBackups(path, newBackup string) (markerBlocked bool) {
 	const keepNewest = 3 // besides the new snapshot and the first one
 	dir := filepath.Dir(path)
 	prefix := filepath.Base(path) + ".bak."
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return
+		return false
 	}
 
 	type backup struct {
@@ -239,7 +281,7 @@ func pruneCookieBackups(path, newBackup string) {
 		backups = append(backups, backup{name: entry.Name(), stamp: m[1], seq: seq, info: info})
 	}
 	if len(backups) == 0 {
-		return
+		return false
 	}
 	sort.Slice(backups, func(i, j int) bool {
 		if backups[i].stamp != backups[j].stamp {
@@ -250,27 +292,33 @@ func pruneCookieBackups(path, newBackup string) {
 
 	markerPath := path + firstBackupMarker
 	first := ""
-	if raw, err := os.ReadFile(markerPath); err == nil { // #nosec G304 -- fixed name beside the operator-configured cookie store.
-		// The record is only ever compared with listed names, never opened.
-		first = strings.TrimSpace(string(raw))
+	if info, err := statBackupMarker(markerPath); err == nil {
+		first = readFirstBackupMarker(markerPath, info)
 	} else if os.IsNotExist(err) {
 		first = backups[0].name
 		if privfile.Write(markerPath, []byte(first+"\n")) != nil {
-			return // without the record, prune nothing rather than guess later
+			return true // without the record, prune nothing rather than guess later
 		}
 	} else {
-		return
+		return true
 	}
 
 	current := filepath.Base(newBackup)
 	var rest []backup
+	firstListed := false
 	for _, b := range backups {
-		if b.name != current && b.name != first {
+		if b.name == first {
+			firstListed = true
+		} else if b.name != current {
 			rest = append(rest, b)
 		}
 	}
+	// Only a marker that names a listed regular snapshot can protect it.
+	if !firstListed {
+		return true
+	}
 	if len(rest) <= keepNewest {
-		return
+		return false
 	}
 	for _, old := range rest[:len(rest)-keepNewest] {
 		candidate := filepath.Join(dir, old.name)
@@ -279,6 +327,7 @@ func pruneCookieBackups(path, newBackup string) {
 			_ = os.Remove(candidate)
 		}
 	}
+	return false
 }
 
 // stampTimestamps gives new rows real creation/access/update times. Apply's
@@ -307,7 +356,11 @@ func (s *ChromeStore) Apply(d cookie.Diff) error {
 	if err != nil {
 		return err
 	}
-	pruneCookieBackups(s.path, backup)
+	markerBlocked := pruneCookieBackups(s.path, backup)
+	if markerBlocked && !s.markerWarningActive {
+		fmt.Fprintln(os.Stderr, "agentpantry: backup pruning paused. Check the .agentpantry-first-backup marker beside the cookie database. Snapshots will accumulate until it names a verified backup.")
+	}
+	s.markerWarningActive = markerBlocked
 
 	tx, err := s.db.Begin()
 	if err != nil {

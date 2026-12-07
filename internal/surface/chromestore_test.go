@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/escoffier-labs/agentpantry/internal/cookie"
@@ -633,7 +634,9 @@ func TestPruneCookieBackupsOrdersByNameNotMtime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	pruneCookieBackups(path, filepath.Join(dir, names[len(names)-1]))
+	if pruneCookieBackups(path, filepath.Join(dir, names[len(names)-1])) {
+		t.Fatal("unexpected marker warning after initialization")
+	}
 
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -714,4 +717,110 @@ func TestPruneCookieBackupsKeepsFirstSnapshotWhenClockStepsBack(t *testing.T) {
 	if raw, err := os.ReadFile(path + firstBackupMarker); err != nil || strings.TrimSpace(string(raw)) != first {
 		t.Fatalf("first-snapshot record = %q, %v; want %q", raw, err, first)
 	}
+}
+
+func TestPruneCookieBackupsPreservesSnapshotsWhenMarkerIsUnusable(t *testing.T) {
+	const first = "Cookies.bak.20261201T100000Z"
+	for _, tc := range []struct {
+		name  string
+		plant func(t *testing.T, marker string)
+	}{
+		{"empty", func(t *testing.T, marker string) { writeBackupFixture(t, marker, "") }},
+		{"path-like", func(t *testing.T, marker string) { writeBackupFixture(t, marker, "../"+first+"\n") }},
+		{"stale", func(t *testing.T, marker string) { writeBackupFixture(t, marker, "Cookies.bak.20261201T090000Z\n") }},
+		{"oversized", func(t *testing.T, marker string) {
+			writeBackupFixture(t, marker, first+"\n"+strings.Repeat(" ", maxFirstBackupMarker))
+		}},
+		{"directory", func(t *testing.T, marker string) {
+			if err := os.Mkdir(marker, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path, backups := backupPruningFixture(t)
+			tc.plant(t, path+firstBackupMarker)
+			if !pruneCookieBackups(path, backups[len(backups)-1]) {
+				t.Fatal("expected a marker warning while backups are retained")
+			}
+			assertBackupFixturesRemain(t, backups)
+		})
+	}
+}
+
+func TestReadFirstBackupMarkerRejectsRegularReplacement(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "marker")
+	writeBackupFixture(t, marker, "Cookies.bak.20261201T100000Z\n")
+	info, err := statBackupMarker(marker)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Keep the old file alive to prevent its identity from being reused.
+	if err := os.Rename(marker, filepath.Join(dir, "old-marker")); err != nil {
+		t.Fatal(err)
+	}
+	writeBackupFixture(t, marker, "Cookies.bak.20261201T160000Z\n")
+	if err := os.Chtimes(marker, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	if name := readFirstBackupMarker(marker, info); name != "" {
+		t.Fatalf("accepted replacement marker: %q", name)
+	}
+}
+
+func TestReadBackupMarkerNameRejectsReadError(t *testing.T) {
+	if got := readBackupMarkerName(iotest.ErrReader(errors.New("marker read failed"))); got != "" {
+		t.Fatalf("accepted unreadable marker: %q", got)
+	}
+}
+
+func backupPruningFixture(t *testing.T) (path string, backups []string) {
+	t.Helper()
+	path = filepath.Join(t.TempDir(), "Cookies")
+	for hour := 10; hour < 17; hour++ {
+		backup := fmt.Sprintf("%s.bak.20261201T%02d0000Z", path, hour)
+		writeBackupFixture(t, backup, "")
+		backups = append(backups, backup)
+	}
+	return path, backups
+}
+
+func assertBackupFixturesRemain(t *testing.T, backups []string) {
+	t.Helper()
+	for _, backup := range backups {
+		if _, err := os.Stat(backup); err != nil {
+			t.Errorf("snapshot %s must survive: %v", filepath.Base(backup), err)
+		}
+	}
+}
+
+func writeBackupFixture(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func FuzzFirstBackupMarker(f *testing.F) {
+	const name = "Cookies.bak.20261201T100000Z"
+	f.Add("")
+	f.Add("\n")
+	f.Add(strings.Repeat(" ", maxFirstBackupMarker-len(name)))
+	f.Add(strings.Repeat(" ", maxFirstBackupMarker-len(name)+1))
+	f.Fuzz(func(t *testing.T, suffix string) {
+		input := name + suffix
+		r := strings.NewReader(input)
+		got := readBackupMarkerName(r)
+		if read := len(input) - r.Len(); read > maxFirstBackupMarker+1 {
+			t.Fatalf("read %d bytes past the marker limit", read)
+		}
+		if len(input) > maxFirstBackupMarker {
+			if got != "" {
+				t.Fatal("accepted an oversized marker")
+			}
+		} else if want := strings.TrimSpace(input); got != want {
+			t.Fatalf("marker = %q, want %q", got, want)
+		}
+	})
 }
