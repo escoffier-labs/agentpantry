@@ -1,24 +1,8 @@
-<p align="center">
-  <img src="docs/assets/agentpantry-social-preview.jpg" alt="Agent Pantry banner" width="900">
-</p>
+# Agent Pantry
 
-<h1 align="center">Agent Pantry</h1>
+Agent Pantry is a Go CLI for syncing browser sessions and named secrets between two machines you control. The source applies your domain and secret-name policies. The sink receives changes over an encrypted connection and writes them to the local stores you configure.
 
-<p align="center">
-  <img src="docs/assets/marks/agentpantry-circle.svg" alt="" width="40" height="40">
-</p>
-
-<p align="center">
-  <strong>Your agent machine needs your logins. Pantry ships them sealed.</strong>
-</p>
-
-<p align="center">
-  Opt-in browser session and secret sync for AI agent hosts: AES-256-GCM frames, allowlisted domains, source to sink. Not a password manager and not a cloud vault. One local Go binary.
-</p>
-
-<p align="center">
-  <a href="https://brigade.tools/agentpantry">Website</a> · <a href="#install">Install</a> · <a href="https://brigade.tools">Brigade hub</a>
-</p>
+[Install](#install) · [Platform support](#platform-support) · [Compare with agentcookie](#agent-pantry-vs-agentcookie) · [Threat model](docs/threat-model.md) · [Project website](https://brigade.tools/agentpantry)
 
 <p align="center">
   <img src="https://shieldcn.dev/github/ci/escoffier-labs/agentpantry.svg?branch=master&workflow=ci.yml" alt="CI status">
@@ -27,15 +11,11 @@
   <img src="https://shieldcn.dev/badge/license-MIT-green.svg" alt="MIT license">
 </p>
 
-Agents run on a different machine than the one you browse on. Your logins and API keys live on the daily driver, the laptop or desktop where you are already signed in. Copying cookie files across by hand breaks when a session refreshes, and it leaks into shell history, dotfiles, and git.
+## Agent Pantry vs agentcookie
 
-Agent Pantry reads sessions and named secrets on the daily driver and writes them where the agent runs. Its one promise: only domains on your allowlist and secrets you name ever leave, every connection is sealed with its own key, and a deny entry always beats an allow entry.
+**agentcookie** documents a Chrome workflow from a Mac to a Linux host over Tailscale, with cookie policies on both machines. If that describes your setup, start with its guide. [agentcookie README](https://github.com/mvanhorn/agentcookie/blob/155a64b9e47221b86689c03e34ee55190ef44ef4/README.md)
 
-<p align="center">
-  <img src="docs/assets/source-sink.svg" alt="Source daily driver allowlist seals AES-256-GCM frames to agent machine sink surfaces" width="880">
-</p>
-
-<p align="center"><em>Source → seal → sink. Opt-in domains only.</em></p>
+**Agent Pantry** is a better fit when you also need named secrets or a verifiable record of changes. For example, a team using KeePass or 1Password can select tagged entries and apply a separate secret-name policy. Optional signed receipts record counts and a digest so an operator can check the log without reading secret values. On macOS, Agent Pantry supports Firefox and CDP. It has no native Keychain reader. [Secret sources](docs/configuring-sources.md) · [Receipt verification](#record-a-receipt) · [Platform support](#platform-support)
 
 ## Install
 
@@ -53,6 +33,17 @@ agentpantry status
 ```
 
 ## How it works
+
+Agent Pantry encrypts data in transit with AES-256-GCM. Before applying a change, the sink checks the frame’s authenticity and rejects repeated or out-of-order counters. The default SQLite sidecar stores plaintext, so anyone with read access to that file can read its contents.
+
+```mermaid
+flowchart TD
+  accTitle: Agent Pantry sync and trust boundaries
+  accDescr: The source filters changes by policy. The sink verifies encrypted frames before applying them to local stores.
+  source["Source machine"] --> policy["Apply domain and secret-name policies"]
+  policy -->|"AES-256-GCM over the connection"| sink["Sink checks authenticity and replay counter"]
+  sink --> stores["Configured local stores"]
+```
 
 | # | Stage | The question it answers | Where in the code |
 |---|---|---|---|
@@ -273,16 +264,6 @@ Source: `internal/doctor/doctor.go`, `cmd/agentpantry/main.go`
 
 Source: `internal/lane/lane.go`, `cmd/agentpantry/verify.go`
 
-### Handing off from a public-web reader
-
-Some agent web readers deliberately refuse signed-in profiles and stop with a "requires auth" or challenge result. That is where agentpantry takes over. It keeps a named local browser lane signed in, and the agent reads the authenticated page there. Run `verify` first to confirm the lane is still signed in:
-
-```bash
-agentpantry browser -config ./sink.toml --profile ~/lanes/research --port 9223 --keep-open
-```
-
-The `--profile` directory persists between launches, so the lane stays warm. To refresh a lane you already drive, run `agentpantry restore -config ./sink.toml --to cdp=http://127.0.0.1:9223`. Match the browser's user agent, timezone, and language to where the session was minted, or the site may flag it anyway.
-
 ## Quickstart
 
 On the sink (agent machine):
@@ -397,15 +378,14 @@ state you explicitly allow.
 
 - Domains are opt-in. No cookie syncs until its domain is in `domains.allow`.
   An empty allow list permits nothing, and a `domains.deny` entry overrides any
-  allow match. Secrets sync only from a configured `secrets_dir` or tagged
-  KeePass entries, gated by `[secret_names]`.
+  allow match. The `[secret_names]` policy applies to secrets from a configured
+  directory, tagged KeePass entries, and tagged 1Password items.
 - The sidecar SQLite is plaintext, mode 0600. Treat the sink like a secret
   store: anyone who can read that file can impersonate the synced sessions.
 - The pre-shared key file is written 0600 and must be kept off shared storage.
 - Cookie values are never logged. Cookie names and hosts may appear in stderr
   expiry warnings during sync and in `inventory --json` near-expiry output.
-  Values live only in memory, in the encrypted frames on the wire, and in the
-  sidecar.
+  The configured sink surfaces determine where values are stored on disk.
 - Transport is AES-256-GCM with a shared key. Run it over Tailscale, Twingate,
   a LAN you trust, or an SSH tunnel.
 - The sink defaults to loopback. Both `doctor` and `agentpantry sink` startup
