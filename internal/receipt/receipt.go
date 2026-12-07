@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -223,7 +224,9 @@ func (l *Log) now() time.Time {
 }
 
 // Append writes one receipt for a successful non-empty sync event.
-func (l *Log) Append(event string, p wire.Payload) error {
+// Previous keys authenticate existing state during rotation. New records and
+// tips are always signed with l.Key.
+func (l *Log) Append(event string, p wire.Payload, previousKeys ...[]byte) error {
 	if l.Path == "" {
 		return errors.New("receipt path is empty")
 	}
@@ -242,31 +245,24 @@ func (l *Log) Append(event string, p wire.Payload) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
-	if err := os.MkdirAll(filepath.Dir(l.Path), dirPerm); err != nil {
-		return err
-	}
-	prev, lastSeq, tip, hasTip, err := lastState(l.Path)
+	keys := append([][]byte{l.Key}, previousKeys...)
+	end, checkpoint, err := lastState(l.Path, keys)
 	if err != nil {
 		return err
 	}
-	if hasTip && tip.Seq > lastSeq {
-		return fmt.Errorf("receipt tip seq %d is ahead of log seq %d (log truncated?)", tip.Seq, lastSeq)
-	}
-	if !hasTip {
-		if err := writeTip(HeadPath(l.Path), macKey, 0, GenesisPrev); err != nil {
-			return err
-		}
+	if end.seq == math.MaxInt {
+		return errors.New("receipt sequence exhausted")
 	}
 	rec := Record{
 		V:           SchemaVersion,
-		Seq:         lastSeq + 1,
+		Seq:         end.seq + 1,
 		TS:          l.now().UTC().Format(time.RFC3339),
 		Role:        l.Role,
 		SourceID:    l.SourceID,
 		SinkID:      l.SinkID,
 		Event:       event,
 		PayloadHash: payloadHash,
-		PrevHash:    prev,
+		PrevHash:    end.hash,
 	}
 	sig, err := sign(macKey, rec)
 	if err != nil {
@@ -280,10 +276,21 @@ func (l *Log) Append(event string, p wire.Payload) error {
 	if len(line) > maxLine {
 		return fmt.Errorf("receipt line exceeds %d bytes", maxLine)
 	}
+	if err := os.MkdirAll(filepath.Dir(l.Path), dirPerm); err != nil {
+		return err
+	}
+	headPath := HeadPath(l.Path)
+	// Initialize the tip or catch it up before writing another record. If
+	// this append is interrupted too, the tip can still lag by only one.
+	if checkpoint {
+		if err := writeTip(headPath, macKey, end.seq, end.hash); err != nil {
+			return err
+		}
+	}
 	if err := appendLine(l.Path, line); err != nil {
 		return err
 	}
-	return writeTip(HeadPath(l.Path), macKey, rec.Seq, recordHash(line))
+	return writeTip(headPath, macKey, rec.Seq, recordHash(line))
 }
 
 func sign(macKey []byte, rec Record) (string, error) {
@@ -336,88 +343,105 @@ func recordHash(line []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func lastState(path string) (string, int, tipFile, bool, error) {
-	var tip tipFile
-	line, err := lastLine(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", 0, tip, false, err
-	}
-	prev := GenesisPrev
-	logSeq := 0
-	if err == nil && len(line) > 0 {
-		rec, perr := parseRecord(line)
-		if perr != nil {
-			return "", 0, tip, false, perr
-		}
-		prev = recordHash(line)
-		logSeq = rec.Seq
-	}
-	tip, tipErr := readTip(HeadPath(path))
-	if errors.Is(tipErr, os.ErrNotExist) {
-		// A blank final line is an empty slice. Only an empty or missing log returns nil.
-		if line != nil {
-			return "", 0, tip, false, errors.New("receipt tip missing")
-		}
-		return prev, logSeq, tip, false, nil
-	}
-	if tipErr != nil {
-		return prev, logSeq, tip, false, tipErr
-	}
-	return prev, logSeq, tip, true, nil
+type chainEnd struct {
+	seq      int
+	hash     string
+	prevHash string
 }
 
-func lastLine(path string) ([]byte, error) {
-	info, err := os.Lstat(path)
+func lastState(path string, keys [][]byte) (chainEnd, bool, error) {
+	end := chainEnd{hash: GenesisPrev}
+	previous, last, err := lastLines(path)
 	if err != nil {
-		return nil, err
+		return end, false, err
+	}
+	tip, err := readTip(HeadPath(path))
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		if last != nil {
+			return end, false, errors.New("receipt tip missing")
+		}
+		return end, true, nil
+	case err != nil:
+		return end, false, err
+	}
+
+	if last != nil {
+		if len(bytes.TrimSpace(last)) == 0 {
+			return end, false, errors.New("receipt tail: empty line")
+		}
+		rec, err := parseRecord(last)
+		if err != nil {
+			return end, false, fmt.Errorf("receipt tail: %w", err)
+		}
+		prev := end
+		if previous != nil {
+			rec, err := parseRecord(previous)
+			if err != nil {
+				return end, false, fmt.Errorf("preceding receipt: %w", err)
+			}
+			prev = chainEnd{seq: rec.Seq, hash: recordHash(previous)}
+		}
+		if err := verifyRecord(keys, rec, prev); err != nil {
+			return end, false, err
+		}
+		end = chainEnd{seq: rec.Seq, hash: recordHash(last), prevHash: rec.PrevHash}
+	}
+
+	if err := checkTip(keys, tip, end); err != nil {
+		return end, false, err
+	}
+	return end, tip.Seq < end.seq, nil
+}
+
+// lastLines reads at most two records and one preceding delimiter. A nil last
+// line denotes an absent or zero-byte log. A blank line is a non-nil slice.
+func lastLines(path string) (previous, last []byte, err error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing symlinked receipt path %s", path)
+		return nil, nil, fmt.Errorf("refusing symlinked receipt path %s", path)
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("receipt path %s is not a regular file", path)
+		return nil, nil, fmt.Errorf("receipt path %s is not a regular file", path)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		return nil, nil, fmt.Errorf("receipt perms %v are too open, want 0600", info.Mode().Perm())
 	}
 	if info.Size() == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	f, err := os.Open(path) // #nosec G304 -- receipt path is operator-selected.
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() { _ = f.Close() }()
 
-	// A well-formed log ends with newline. Refuse a truncated trailing line
-	// so the next append cannot chain off incomplete bytes.
-	if _, err := f.Seek(-1, io.SeekEnd); err != nil {
-		return nil, err
-	}
-	tail := make([]byte, 1)
-	if _, err := io.ReadFull(f, tail); err != nil {
-		return nil, err
-	}
-	if tail[0] != '\n' {
-		return nil, fmt.Errorf("receipt log %s does not end with a newline", path)
-	}
-
-	readN := info.Size()
-	if readN > int64(maxLine)+1 {
-		readN = int64(maxLine) + 1
-	}
-	if _, err := f.Seek(-readN, io.SeekEnd); err != nil {
-		return nil, err
-	}
+	readN := min(info.Size(), 2*(maxLine+1)+1)
+	offset := info.Size() - readN
 	buf := make([]byte, readN)
-	if _, err := io.ReadFull(f, buf); err != nil {
-		return nil, err
+	if _, err := f.ReadAt(buf, offset); err != nil {
+		return nil, nil, err
 	}
-	buf = bytes.TrimSuffix(buf, []byte("\n"))
-	if i := bytes.LastIndexByte(buf, '\n'); i >= 0 {
-		buf = buf[i+1:]
+	if buf[len(buf)-1] != '\n' {
+		return nil, nil, fmt.Errorf("receipt log %s does not end with a newline", path)
 	}
-	if len(buf) > maxLine {
-		return nil, fmt.Errorf("receipt line exceeds %d bytes", maxLine)
+	buf = buf[:len(buf)-1]
+	i := bytes.LastIndexByte(buf, '\n')
+	last = buf[i+1:]
+	if i >= 0 {
+		j := bytes.LastIndexByte(buf[:i], '\n')
+		previous = buf[j+1 : i]
 	}
-	return buf, nil
+	if len(last) > maxLine || len(previous) > maxLine {
+		return nil, nil, fmt.Errorf("receipt line exceeds %d bytes", maxLine)
+	}
+	return previous, last, nil
 }
 
 func appendLine(path string, line []byte) error {
@@ -488,40 +512,49 @@ func Verify(path string, keys ...[]byte) (int, error) {
 	}
 
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), maxLine)
-	prev := GenesisPrev
-	n := 0
-	lastHash := ""
-	lastSeq := 0
-	prevHash := GenesisPrev
+	sc.Buffer(make([]byte, 64*1024), maxLine+1)
+	end := chainEnd{hash: GenesisPrev}
 	for sc.Scan() {
 		line := sc.Bytes()
 		if len(bytes.TrimSpace(line)) == 0 {
-			return n, fmt.Errorf("receipt %d: empty line", n+1)
+			return end.seq, fmt.Errorf("receipt %d: empty line", end.seq+1)
 		}
 		rec, err := parseRecord(line)
 		if err != nil {
-			return n, fmt.Errorf("receipt %d: %w", n+1, err)
+			return end.seq, fmt.Errorf("receipt %d: %w", end.seq+1, err)
 		}
-		if rec.Seq != n+1 {
-			return n, fmt.Errorf("receipt %d: seq %d, want %d", n+1, rec.Seq, n+1)
+		if err := verifyRecord(keys, rec, end); err != nil {
+			return end.seq, err
 		}
-		if rec.PrevHash != prev {
-			return n, fmt.Errorf("receipt %d: prev_hash mismatch", n+1)
-		}
-		if err := verifySig(keys, rec); err != nil {
-			return n, fmt.Errorf("receipt %d: %w", n+1, err)
-		}
-		prevHash = prev
-		lastHash = recordHash(line)
-		lastSeq = rec.Seq
-		prev = lastHash
-		n++
+		end = chainEnd{seq: rec.Seq, hash: recordHash(line), prevHash: rec.PrevHash}
 	}
 	if err := sc.Err(); err != nil {
-		return n, err
+		return end.seq, err
 	}
-	return n, checkTip(headPath, keys, n, lastSeq, lastHash, prevHash)
+	tip, err := readTip(headPath)
+	if errors.Is(err, os.ErrNotExist) {
+		if end.seq == 0 {
+			return 0, nil
+		}
+		return end.seq, errors.New("receipt tip missing")
+	}
+	if err != nil {
+		return end.seq, err
+	}
+	return end.seq, checkTip(keys, tip, end)
+}
+
+func verifyRecord(keys [][]byte, rec Record, prev chainEnd) error {
+	if prev.seq == math.MaxInt || rec.Seq != prev.seq+1 {
+		return fmt.Errorf("receipt %d: seq %d does not follow %d", rec.Seq, rec.Seq, prev.seq)
+	}
+	if rec.PrevHash != prev.hash {
+		return fmt.Errorf("receipt %d: prev_hash mismatch", rec.Seq)
+	}
+	if err := verifySig(keys, rec); err != nil {
+		return fmt.Errorf("receipt %d: %w", rec.Seq, err)
+	}
+	return nil
 }
 
 func parseRecord(line []byte) (Record, error) {
@@ -577,7 +610,7 @@ func ReadAll(path string) ([]Record, error) {
 	}
 	defer func() { _ = f.Close() }()
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), maxLine)
+	sc.Buffer(make([]byte, 64*1024), maxLine+1)
 	var out []Record
 	for sc.Scan() {
 		line := sc.Bytes()
@@ -703,38 +736,19 @@ func verifyTipSig(keys [][]byte, tip tipFile) error {
 	return last
 }
 
-func checkTip(headPath string, keys [][]byte, n, lastSeq int, lastHash, prevHash string) error {
-	tip, err := readTip(headPath)
-	if n == 0 {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if err := verifyTipSig(keys, tip); err != nil {
-			return err
-		}
-		if tip.Seq == 0 && tip.Hash == GenesisPrev {
-			return nil
-		}
-		return errors.New("receipt tip present but log is empty")
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		return errors.New("receipt tip missing")
-	}
-	if err != nil {
-		return err
-	}
+func checkTip(keys [][]byte, tip tipFile, end chainEnd) error {
 	if err := verifyTipSig(keys, tip); err != nil {
 		return err
 	}
-	if tip.Seq == lastSeq && tip.Hash == lastHash {
+	if tip.Seq == end.seq && tip.Hash == end.hash {
 		return nil
 	}
-	// One-record crash window: appendLine fsynced, writeTip did not.
-	// An attacker without the MAC key cannot manufacture this state.
-	if tip.Seq == lastSeq-1 && tip.Hash == prevHash {
+	if tip.Seq > end.seq {
+		return fmt.Errorf("receipt tip seq %d is ahead of log seq %d (log truncated?)", tip.Seq, end.seq)
+	}
+	// One-record crash window: the authenticated tail was synced, but the
+	// tip still identifies the preceding receipt (or genesis).
+	if tip.Seq == end.seq-1 && tip.Hash == end.prevHash {
 		return nil
 	}
 	return errors.New("receipt tip mismatch")

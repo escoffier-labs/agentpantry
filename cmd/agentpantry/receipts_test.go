@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -8,7 +9,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/escoffier-labs/agentpantry/internal/config"
 	"github.com/escoffier-labs/agentpantry/internal/cookie"
+	"github.com/escoffier-labs/agentpantry/internal/keyfile"
 	"github.com/escoffier-labs/agentpantry/internal/receipt"
 	"github.com/escoffier-labs/agentpantry/internal/secret"
 	"github.com/escoffier-labs/agentpantry/internal/wire"
@@ -113,5 +116,56 @@ func TestReceiptsVerifyDetectsTamper(t *testing.T) {
 	}
 	if !strings.Contains(stderr, "receipt") {
 		t.Fatalf("error should name the receipt, got %q", stderr)
+	}
+}
+
+func TestReceiptHookRecoversAndUsesCurrentKey(t *testing.T) {
+	for role, event := range map[string]string{"source": receipt.EventSend, "sink": receipt.EventApply} {
+		t.Run(role, func(t *testing.T) {
+			dir := t.TempDir()
+			var c config.Config
+			c.Role = role
+			c.KeyPath = filepath.Join(dir, "psk.key")
+			c.Receipts.Enabled = true
+			c.Receipts.Path = filepath.Join(dir, "receipts.jsonl")
+			tipPath := receipt.HeadPath(c.Receipts.Path)
+			oldKey := bytes.Repeat([]byte{1}, 32)
+			newKey := bytes.Repeat([]byte{2}, 32)
+			if _, err := keyfile.WriteWithBackup(c.KeyPath, oldKey, false); err != nil {
+				t.Fatal(err)
+			}
+			hook := receiptHook(c, filepath.Join(dir, "config.toml"), event)
+			p := wire.Payload{Secrets: secret.Diff{Upserts: []secret.Secret{{Name: "fixture", Value: "synthetic"}}}}
+			hook(p)
+			previousTip, err := os.ReadFile(tipPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hook(p)
+			if err := os.WriteFile(tipPath, previousTip, 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := keyfile.WriteWithBackup(keyfile.OldKeyPath(c.KeyPath), oldKey, false); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := keyfile.WriteWithBackup(c.KeyPath, newKey, false); err != nil {
+				t.Fatal(err)
+			}
+			hook(p)
+			if n, err := receipt.Verify(c.Receipts.Path, newKey, oldKey); n != 3 || err != nil {
+				t.Fatalf("Verify after rotation and recovery = %d, %v", n, err)
+			}
+			if _, err := receipt.Verify(c.Receipts.Path, oldKey); err == nil {
+				t.Fatal("old key alone verified new receipts and tip")
+			}
+			if err := keyfile.FinishRotation(c.KeyPath); err != nil {
+				t.Fatal(err)
+			}
+			hook(p)
+			if n, err := receipt.Verify(c.Receipts.Path, newKey, oldKey); n != 4 || err != nil {
+				t.Fatalf("Verify after rotation finished = %d, %v", n, err)
+			}
+		})
 	}
 }

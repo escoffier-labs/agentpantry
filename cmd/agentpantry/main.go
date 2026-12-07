@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf8"
@@ -414,14 +415,17 @@ func receiptHook(c config.Config, cfgPath, event string) func(wire.Payload) {
 		SourceID: id,
 		SinkID:   id,
 	}
+	var mu sync.Mutex
 	return func(p wire.Payload) {
-		key, err := keyfile.Load(c.KeyPath)
+		mu.Lock()
+		defer mu.Unlock()
+		keys, err := loadReceiptKeys(c)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "warning: could not write receipt:", err)
 			return
 		}
-		log.Key = key
-		if err := log.Append(event, p); err != nil {
+		log.Key = keys[0]
+		if err := log.Append(event, p, keys[1:]...); err != nil {
 			fmt.Fprintln(os.Stderr, "warning: could not write receipt:", err)
 		}
 	}

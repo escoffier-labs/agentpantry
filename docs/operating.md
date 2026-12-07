@@ -317,10 +317,25 @@ rejected.
 ### Recover a missing receipt tip
 
 If a nonempty receipt log loses its tip, `receipts verify` fails and the source
-or sink warns that it could not write a receipt. The log stays intact and no
-replacement tip is signed. An interrupted tip update can leave a signed tip
-one record behind. Verification accepts that state when the tip matches the
-preceding hash, and the next append advances the tip.
+or sink warns that it could not write a receipt. The writer also refuses to
+append if the tip or tail fails authentication, or if their hashes or sequences
+disagree. It leaves both files intact in these cases. Use `receipts verify` to
+check the full chain.
+
+An interruption can leave the signed tip one record behind. The writer checks
+the tail's signature and its link to the preceding receipt or genesis, then
+updates the tip before appending again. If initialization stopped after writing
+a signed genesis tip but before creating the log, verification reports a missing
+log. The next append can initialize it if the genesis tip authenticates.
+
+During key rotation, the writer can authenticate an existing tip or tail with
+the key in `psk.key.old` while that file is available. It signs new records and
+tip updates with the current key. If a tip or tail still needs the old key after
+it has been retired, resume recording at a fresh path using the steps below.
+Full verification still requires the keys that signed the records being checked.
+
+A matching older signed log and tip can pass local verification. The files
+alone cannot establish whether they are the newest pair.
 
 Stop the source or sink that writes the log before recovery. The default log
 is `receipts.jsonl` beside its config. An explicit `[receipts]` `path` is used
@@ -328,8 +343,9 @@ as supplied, so a relative path is resolved from the process's working
 directory. For a log ending in `.jsonl`, replace that suffix with `.head` to
 find its tip. For any other name, append `.head`.
 
-- To resume the existing chain, preserve the damaged files and restore the log
-  and its matching tip together from a trusted backup. Keep both files at mode
+- To resume the existing chain, first copy the damaged log and tip (whichever
+  files remain) to a separate location. Then restore the log and its matching tip
+  together from a trusted backup. Keep the copies and restored files at mode
   `0600`. Run `agentpantry receipts verify --config CONFIG --path LOG` with the
   actual config and absolute log path, and check the expected receipt count
   before restarting the writer.
