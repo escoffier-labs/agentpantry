@@ -103,8 +103,10 @@ func Load(path string) (Config, error) {
 
 // LoadChecked parses path and also returns the names of any keys the config
 // schema does not recognize, so a misspelled or misplaced key (for example
-// secrets_dir landing under [domains]) surfaces instead of being silently
-// ignored.
+// secret_dir for secrets_dir) surfaces instead of being silently ignored.
+// Unknown keys that look like a domain or secret-name policy are not returned
+// as warnings: they are load errors, because ignoring one leaves a deny list
+// empty.
 func LoadChecked(path string) (Config, []string, error) {
 	var c Config
 	md, err := toml.DecodeFile(path, &c)
@@ -129,6 +131,21 @@ func LoadChecked(path string) (Config, []string, error) {
 		if len(k) > 0 && strings.EqualFold(k[0], "tailnet") && k[0] != "tailnet" {
 			return c, nil, fmt.Errorf("section must be exactly [tailnet]: %s", k[0])
 		}
+		for _, section := range []string{"domains", "secret_names"} {
+			if len(k) > 0 && strings.EqualFold(k[0], section) && k[0] != section {
+				return c, nil, fmt.Errorf("section must be exactly [%s]: %s", section, k[0])
+			}
+			// The decoder matches field names without regard to case, so deny
+			// and DENY in one section would both decode into the same list and
+			// the survivor would depend on map order.
+			if len(k) == 2 && k[0] == section {
+				for _, list := range []string{"allow", "deny"} {
+					if strings.EqualFold(k[1], list) && k[1] != list {
+						return c, nil, fmt.Errorf("key must be exactly %s inside [%s]: %s", list, section, k[1])
+					}
+				}
+			}
+		}
 		if len(k) == 1 {
 			// Case-folded so Allow_Nodes or ALLOW_NODES cannot slip past as an
 			// unknown-key warning and leave the sink ungated.
@@ -141,6 +158,17 @@ func LoadChecked(path string) (Config, []string, error) {
 	var unknown []string
 	for _, k := range md.Undecoded() {
 		unknown = append(unknown, k.String())
+	}
+	for _, k := range md.Undecoded() {
+		if err := policyTypo(k); err != nil {
+			return c, unknown, err
+		}
+	}
+	if err := c.Domains.Validate(); err != nil {
+		return c, unknown, err
+	}
+	if err := c.SecretNames.Validate(); err != nil {
+		return c, unknown, err
 	}
 	if c.Tailnet != nil {
 		if err := c.Tailnet.Validate(); err != nil {
@@ -306,4 +334,75 @@ func Save(path string, c Config) error {
 		return err
 	}
 	return privfile.Write(path, buf.Bytes())
+}
+
+// policyTypo returns an error when an undecoded key looks like a misspelled or
+// misplaced [domains] or [secret_names] policy. Those sections are deny-wins
+// security controls, and a policy that fails to load must not degrade to a
+// warning with an empty deny list.
+func policyTypo(k toml.Key) error {
+	// A quoted key such as "domains.deny" is one segment; split it so it is
+	// judged like the dotted form it was meant to be.
+	var parts []string
+	for _, seg := range k {
+		parts = append(parts, strings.Split(seg, ".")...)
+	}
+	if len(parts) == 0 {
+		return nil
+	}
+	// A key inside the real [tailnet] or [onepassword] table is validated by
+	// that section's own strict checks. A quoted top-level key such as
+	// "tailnet.deny" is not inside the table, so it is judged here.
+	if len(k) > 1 && (k[0] == "tailnet" || k[0] == "onepassword") {
+		return nil
+	}
+	first := parts[0]
+	if first == "domains" || first == "secret_names" {
+		return fmt.Errorf("unknown %s key: %s", first, k.String())
+	}
+	folded := strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(first))
+	for section, target := range map[string]string{"domains": "domains", "secret_names": "secretnames"} {
+		if editDistance(folded, target) <= 2 {
+			return fmt.Errorf("unknown key %s looks like a misspelling of [%s]", k.String(), section)
+		}
+	}
+	// Any other unknown key that names an allow, deny or block list was meant
+	// as policy (deny_domains, blocked_domains, [policy] deny), and it is not
+	// one the loader reads.
+	for _, part := range parts {
+		for _, word := range strings.FieldsFunc(strings.ToLower(part), func(r rune) bool { return r == '_' || r == '-' }) {
+			if policyWords[word] {
+				return fmt.Errorf("unknown key %s: an allow or deny list is only read as allow or deny inside [domains] or [secret_names]", k.String())
+			}
+		}
+	}
+	return nil
+}
+
+// policyWords are the words that mark an unknown key as an attempted policy list.
+var policyWords = map[string]bool{
+	"allow": true, "allowed": true, "allowlist": true,
+	"deny": true, "denied": true, "denylist": true,
+	"block": true, "blocked": true, "blocklist": true,
+}
+
+// editDistance is the Levenshtein distance between two short ASCII strings.
+func editDistance(a, b string) int {
+	prev := make([]int, len(b)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(a); i++ {
+		cur := make([]int, len(b)+1)
+		cur[0] = i
+		for j := 1; j <= len(b); j++ {
+			cost := 1
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[len(b)]
 }

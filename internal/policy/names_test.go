@@ -1,6 +1,9 @@
 package policy
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestNamesPermit(t *testing.T) {
 	d := Names{Deny: []string{"bad"}}
@@ -17,5 +20,17 @@ func TestNamesPermit(t *testing.T) {
 	w := Names{Allow: []string{"gh_token"}}
 	if !w.Permit("gh_token") || w.Permit("other") {
 		t.Fatal("non-empty allow is a whitelist")
+	}
+}
+
+func TestNamesValidateRejectsOnlyEmptyEntries(t *testing.T) {
+	for _, policy := range []Names{{Allow: []string{""}}, {Deny: []string{""}}} {
+		err := policy.Validate()
+		if err == nil || !strings.Contains(err.Error(), "secret_names.") || !strings.Contains(err.Error(), `""`) {
+			t.Fatalf("Validate() error = %v, want list and quoted entry", err)
+		}
+	}
+	if err := (Names{Allow: []string{" GitHub:Token/* ", "  "}, Deny: []string{"Case-Sensitive"}}).Validate(); err != nil {
+		t.Fatalf("exact secret names should accept punctuation, case, and whitespace: %v", err)
 	}
 }

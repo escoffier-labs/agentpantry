@@ -19,7 +19,24 @@ what is explicitly out of scope.
   additional data) is rejected if it does not advance.
 - **Opt-in scope.** Cookies sync only for domains in the allow list (empty allow
   = nothing). Secrets sync only from the configured `secrets_dir`, optionally
-  narrowed by a secret-name allow/deny policy.
+  narrowed by a secret-name allow/deny policy. A policy that cannot be read
+  as written is a config load error, not a warning: unknown keys in `[domains]`
+  or `[secret_names]`, case variants of those section headers or of their
+  `allow` and `deny` keys, section names within two edits of the real ones
+  (such as `[domain]` or `[secret-names]`), and any other unknown key whose
+  name contains the word allow, deny or block in any common form (such as
+  `deny_domains`, `blocked_domains` or `[policy] deny`). The check works on
+  key names, so a list under an unrelated unknown name (such as
+  `[cookies] exclude`) is still only a warning from `doctor`. Domain entries must be lowercase ASCII host
+  names: labels of letters, digits, `-` and `_` separated by single dots, with
+  at most one leading dot and no trailing dot, wildcard, scheme, port or path.
+  Internationalized names are written in punycode. An IPv4 address is written
+  as four plain decimal parts (`127.0.0.1`, never `127.1` or `0x7f000001`).
+  An IPv6 literal is accepted
+  with or without brackets, in the form a browser stores it: compressed,
+  lowercase, no zone, and hex for an IPv4-mapped address (`::ffff:7f00:1`).
+  Secret-name entries must be non-empty and
+  otherwise remain exact, case-sensitive names.
 - **localStorage is opt-in and narrow.** `localStorage` capture is off by
   default, enabled per browser with `capture_localstorage` on a `kind = "cdp"`
   source only (disk profiles cannot be read safely while the browser holds the
