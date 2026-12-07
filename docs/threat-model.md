@@ -19,16 +19,18 @@ what is explicitly out of scope.
   additional data) is rejected if it does not advance.
 - **Opt-in scope.** Cookies sync only for domains in the allow list (empty allow
   = nothing). Secrets sync only from the configured `secrets_dir`, optionally
-  narrowed by a secret-name allow/deny policy. A policy that cannot be read
-  as written is a config load error, not a warning: unknown keys in `[domains]`
-  or `[secret_names]`, case variants of those section headers or of their
-  `allow` and `deny` keys, section names within two edits of the real ones
-  (such as `[domain]` or `[secret-names]`), and any other unknown key whose
-  name contains the word allow, deny or block in any common form (such as
-  `deny_domains`, `blocked_domains` or `[policy] deny`). The check works on
-  key names, so a list under an unrelated unknown name (such as
-  `[cookies] exclude`) is still only a warning from `doctor`. Domain entries must be lowercase ASCII host
-  names: labels of letters, digits, `-` and `_` separated by single dots, with
+  narrowed by a secret-name allow/deny policy. Config loading rejects unknown
+  keys in `[domains]` and `[secret_names]`, and case variants of the section
+  names or their `allow` and `deny` keys. For other unknown keys, the typo
+  check folds case and removes `-` and `_` from the first dotted component,
+  then rejects names within two edits of either policy
+  section name. It also rejects unknown keys with a component containing a
+  policy word such as `allow`, `denylist`, or `blocked` after splitting the
+  component on `-` and `_`. The `[tailnet]` and `[onepassword]` tables have
+  their own checks. A list under an unrelated unknown key such as
+  `[cookies] exclude` still receives a warning from `doctor`.
+  Domain entries use lowercase ASCII host names with labels of letters,
+  digits, `-` and `_` separated by single dots, with
   at most one leading dot and no trailing dot, wildcard, scheme, port or path.
   Internationalized names are written in punycode. An IPv4 address is written
   as four plain decimal parts (`127.0.0.1`, never `127.1` or `0x7f000001`).

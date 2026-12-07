@@ -225,8 +225,8 @@ Restore limitations:
 | Partitioned or CHIPS cookies | The sidecar model does not preserve the partition key, so restore cannot recreate partitioned identity exactly. |
 | Session storage | Cookies always restore. `localStorage` restores into a `storagestate=` target when a CDP source captured it (see the [localStorage section](surfaces-and-adapters.md#localstorage)). Other targets are cookie-only. `sessionStorage`, IndexedDB, service worker state, and cache data are out of scope. |
 | `storagestate` overwrite guard | `storagestate=<path>` merges into an existing `storageState` JSON (preserving its `origins`). It refuses to overwrite a file that is not valid `storageState` JSON, so pointing `--to` at the wrong path fails loudly instead of clobbering it. |
-| `SameSite=None` on import | Playwright's `storageState` loader hands cookies to Chromium, which requires `Secure` for `SameSite=None`. agentpantry writes the cookie's real attributes. An insecure `None` cookie may be dropped by the browser on import, as with CDP. |
-| `SameSite=None` on CDP | Chromium requires `Secure` when setting `SameSite=None`. CDP may reject insecure cookies with that attribute. |
+| SameSite in `storagestate=` | The format requires a SameSite value. Unspecified SameSite and insecure `None` cookies are written as `Lax`. |
+| SameSite in `cdp=` | Unspecified SameSite and insecure `None` cookies omit the SameSite attribute. Chromium applies its default. |
 | Unreachable CDP | `cdp=` targets must be loopback HTTP(S) endpoints with a reachable DevTools websocket. Remote DevTools URLs are rejected. |
 | Desktop app process state | `desktop-app=` treats a profile lock as possibly running. An absent lock does not prove the app is stopped. The target remains inspection-only in either case. |
 | Desktop app cookie encryption | A Chromium cookie filename is only a layout candidate. Codex and Claude restore stays blocked because no supported injection/read-back bridge or encryption compatibility check is implemented. No app file is opened or written. |
@@ -325,6 +325,24 @@ is unset. `agentpantry source --once` uses the same initial connect, salt
 handshake, read, diff, send, and state-update path, then closes the stream and
 exits. It does not start the filesystem watcher, reconnect loop, or resync
 timer. Dial, handshake, or initial sync failures return a nonzero exit status.
+
+## Service installation and upgrades
+
+`agentpantry install-service --config <path>` uses the config's role to
+write a systemd user unit or print a Windows Scheduled Task registration
+command. The default config uses `agentpantry-source.service` or
+`agentpantry-sink.service` on systemd and the same names without `.service` on
+Windows. A non-default config uses `agentpantry-<role>-<name>-<hash>`, with
+`.service` appended on systemd. The installer derives `<name>` from the
+config filename and `<hash>` from the cleaned absolute config path.
+
+Before enabling the new unit or registering the new task after an upgrade,
+check the old role-based entry for the same config path. On systemd, inspect
+`ExecStart` and disable and remove the old unit if it runs that config. The
+installer prints the cleanup commands when it recognizes a matching legacy
+unit. On Windows, use the printed `schtasks /query` command to inspect the
+legacy task action. Retire the task only if it runs the same config. The
+default config may still use the old role-based entry.
 
 ## Release packaging
 

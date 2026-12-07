@@ -2,9 +2,49 @@
 
 ## Unreleased
 
+### Security
+
+- Config loading rejects unknown keys inside `[domains]` or `[secret_names]`,
+  case variants of those sections and their list keys, and unknown keys that
+  match the policy typo checks. Invalid domain entries and empty secret names
+  also fail validation. Unrelated unknown keys can still produce warnings. (#119)
+- DevTools discovery rejects redirects and bounds target-list responses.
+  WebSocket replies have a size limit, and reads and writes have deadlines. (#116)
+- Chromium CBC cookie decoding checks every PKCS#7 padding byte. (#118)
+- `run` reserves more environment names, including `HOME`, Git and SSH helper
+  variables, CA bundle overrides, and names ending in `_PROXY`. (#120)
+
 ### Changed
+
 - Building from source now requires Go 1.27.4, the floor set by tailscale.com
-  1.106.1.
+  1.106.1. (#115)
+- CI pins GitHub Actions and golangci-lint, uses read-only workflow permissions
+  for CI and fuzz jobs, and adds scheduled fuzzing. `make vuln` and `make gosec`
+  use pinned tool versions with the project's Go toolchain. (#115)
+- `install-service` gives a non-default config a systemd user unit or Windows
+  task name based on its filename and absolute path. Before starting the new
+  unit or task, check whether the old role-based entry runs the same config.
+  See the [service upgrade instructions](docs/operating.md#service-installation-and-upgrades).
+  (#120)
+
+### Fixed
+
+- CDP leaves unspecified SameSite unset. It also leaves SameSite unset for
+  insecure cookies marked `None`. The Playwright storage-state format requires
+  a value, so it writes `Lax` in those cases. Duplicate localStorage rows count
+  once toward the item cap, and unread DevTools pages are reported by count. (#116)
+- Chromium cookie-store writes prune old snapshots on a best-effort basis.
+  Pruning keeps the current snapshot, the recorded first snapshot, and up to
+  three other recent snapshots. (#118)
+- KeePass skips entries in the Recycle Bin and caches empty results. A retry
+  after a failed 1Password poll can reuse successful fetches for unchanged,
+  still-selected items. The snapshot updates only after a successful poll.
+  On Unix, `run` also forwards SIGHUP and SIGQUIT to the child. (#120)
+- SQLite connections opened through the shared URI helpers wait up to 5 seconds
+  on busy locks. The sidecar reuses prepared write statements. The sink listener
+  retries accept errors with backoff and waits up to 30 seconds for handlers
+  during shutdown. Private atomic writes try to sync the parent directory after
+  rename on non-Windows platforms. (#121)
 
 ## v0.8.0 - 2026-11-18
 
