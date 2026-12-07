@@ -13,9 +13,9 @@ Agent Pantry is a Go CLI for syncing browser sessions and named secrets between 
 
 ## Agent Pantry vs agentcookie
 
-**agentcookie** documents a Chrome workflow from a Mac to a Linux host over Tailscale, with cookie policies on both machines. If that describes your setup, start with its guide. [agentcookie README](https://github.com/mvanhorn/agentcookie/blob/155a64b9e47221b86689c03e34ee55190ef44ef4/README.md)
+**agentcookie** features a Chrome workflow from a Mac to a Linux host over Tailscale, with cookie policies on both machines. It also documents Mac-to-Mac sync, Firefox-family sources, and a per-CLI secrets bus for API keys and bearer tokens. [agentcookie README](https://github.com/mvanhorn/agentcookie/blob/155a64b9e47221b86689c03e34ee55190ef44ef4/README.md)
 
-**Agent Pantry** is a better fit when you also need named secrets or a verifiable record of changes. For example, a team using KeePass or 1Password can select tagged entries and apply a separate secret-name policy. Optional signed receipts record counts and a digest so an operator can check the log without reading secret values. On macOS, Agent Pantry supports Firefox and CDP. It has no native Keychain reader. [Secret sources](docs/configuring-sources.md) · [Receipt verification](#record-a-receipt) · [Platform support](#platform-support)
+**Agent Pantry** is a good fit if you keep secrets in KeePass or 1Password and want to select tagged entries under a separate secret-name policy. Each optional sync receipt records counts and a payload digest. The chain uses HMAC with a key derived from the shared secret, so either peer can create and verify receipts. On macOS, Agent Pantry supports Firefox and CDP and has no native Keychain reader. [Secret sources](docs/configuring-sources.md) · [HMAC receipt verification](#record-a-receipt) · [Platform support](#platform-support)
 
 ### Where BrigadeStack fits
 
