@@ -3,6 +3,7 @@ package surface
 import (
 	"database/sql"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -189,6 +190,44 @@ var cookieBackupName = regexp.MustCompile(`^(\d{8}T\d{6}Z)(?:\.([1-9]\d?))?$`)
 // the first one taken. Its name is not a snapshot name, so it is never pruned.
 const firstBackupMarker = ".agentpantry-first-backup"
 
+const maxFirstBackupMarker = 512
+
+func readFirstBackupMarker(path string, before os.FileInfo) string {
+	if !regularBackupMarker(before) || before.Size() > maxFirstBackupMarker {
+		return ""
+	}
+	f, err := openBackupMarker(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+
+	opened, err := f.Stat()
+	if err != nil || !regularBackupMarker(opened) || !sameBackupMarker(before, opened) {
+		return ""
+	}
+	name := readBackupMarkerName(f)
+	after, err := statBackupMarker(path)
+	if err != nil || !regularBackupMarker(after) || !sameBackupMarker(opened, after) {
+		return ""
+	}
+	return name
+}
+
+func sameBackupMarker(a, b os.FileInfo) bool {
+	return a.Size() == b.Size() && a.ModTime().Equal(b.ModTime()) && os.SameFile(a, b)
+}
+
+func readBackupMarkerName(r io.Reader) string {
+	// Read one extra byte to detect growth instead of accepting a truncated
+	// record whose prefix happens to name a listed backup.
+	raw, err := io.ReadAll(io.LimitReader(r, maxFirstBackupMarker+1))
+	if err != nil || len(raw) > maxFirstBackupMarker {
+		return ""
+	}
+	return strings.TrimSpace(string(raw))
+}
+
 // pruneCookieBackups bounds the snapshots backupCookiesDB leaves beside path.
 // It keeps the snapshot this call just made, the first snapshot ever taken,
 // which holds the profile as it was before this tool wrote to it, and the
@@ -198,7 +237,8 @@ const firstBackupMarker = ".agentpantry-first-backup"
 // "<base>.agentpantry-first-backup", not by its place in the ordering: a clock that steps
 // backwards produces snapshots that sort before it. When the record does not
 // exist yet (first write, or snapshots left by an earlier version) the oldest
-// snapshot by name is recorded.
+// snapshot by name is recorded. An unusable record or one that does not name
+// a listed snapshot stops pruning.
 //
 // Only names in the exact shape this package writes are considered, so a
 // manual copy such as Cookies.bak.orig is never touched. A copy named
@@ -250,9 +290,8 @@ func pruneCookieBackups(path, newBackup string) {
 
 	markerPath := path + firstBackupMarker
 	first := ""
-	if raw, err := os.ReadFile(markerPath); err == nil { // #nosec G304 -- fixed name beside the operator-configured cookie store.
-		// The record is only ever compared with listed names, never opened.
-		first = strings.TrimSpace(string(raw))
+	if info, err := statBackupMarker(markerPath); err == nil {
+		first = readFirstBackupMarker(markerPath, info)
 	} else if os.IsNotExist(err) {
 		first = backups[0].name
 		if privfile.Write(markerPath, []byte(first+"\n")) != nil {
@@ -264,12 +303,16 @@ func pruneCookieBackups(path, newBackup string) {
 
 	current := filepath.Base(newBackup)
 	var rest []backup
+	firstListed := false
 	for _, b := range backups {
-		if b.name != current && b.name != first {
+		if b.name == first {
+			firstListed = true
+		} else if b.name != current {
 			rest = append(rest, b)
 		}
 	}
-	if len(rest) <= keepNewest {
+	// Only a marker that names a listed regular snapshot can protect it.
+	if !firstListed || len(rest) <= keepNewest {
 		return
 	}
 	for _, old := range rest[:len(rest)-keepNewest] {
