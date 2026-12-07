@@ -28,7 +28,7 @@ jobs:
       - name: Generate source SBOM
         # Prebuilt syft binary: `go run syft@latest` breaks whenever syft's
         # minimum Go version passes the pinned toolchain (it did on v1.45.1).
-        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0.24.0
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           path: .
           format: spdx-json
