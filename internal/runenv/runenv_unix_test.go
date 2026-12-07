@@ -28,14 +28,32 @@ func TestInvokeSignaledExitCode(t *testing.T) {
 // signal.Notify before cmd.Start, and this test sends SIGTERM only after the
 // child pid file exists (Start has returned).
 func TestInvokeForwardsSIGTERM(t *testing.T) {
+	testForwardedSignal(t, syscall.SIGTERM)
+}
+
+func TestInvokeForwardsSIGHUP(t *testing.T) {
+	testForwardedSignal(t, syscall.SIGHUP)
+}
+
+func TestInvokeForwardsSIGQUIT(t *testing.T) {
+	testForwardedSignal(t, syscall.SIGQUIT)
+}
+
+func testForwardedSignal(t *testing.T, forwarded syscall.Signal) {
+	t.Helper()
 	helper := buildHelper(t)
-	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	args := []string{"-sleep", filepath.Join(t.TempDir(), "child.pid")}
+	if forwarded == syscall.SIGQUIT {
+		helper = buildSignalAwareHelper(t)
+		args = []string{filepath.Join(t.TempDir(), "child.pid")}
+	}
+	pidFile := args[len(args)-1]
 	errCh := make(chan struct {
 		code int
 		err  error
 	}, 1)
 	go func() {
-		code, err := Invoke([]string{helper, "-sleep", pidFile}, os.Environ())
+		code, err := Invoke(append([]string{helper}, args...), os.Environ())
 		errCh <- struct {
 			code int
 			err  error
@@ -58,7 +76,7 @@ func TestInvokeForwardsSIGTERM(t *testing.T) {
 		t.Fatal("child did not write pid file")
 	}
 
-	if err := syscall.Kill(os.Getpid(), syscall.SIGTERM); err != nil {
+	if err := syscall.Kill(os.Getpid(), forwarded); err != nil {
 		t.Fatalf("signal wrapper: %v", err)
 	}
 
@@ -67,7 +85,7 @@ func TestInvokeForwardsSIGTERM(t *testing.T) {
 		if got.err != nil {
 			t.Fatal(got.err)
 		}
-		want := 128 + int(syscall.SIGTERM)
+		want := 128 + int(forwarded)
 		if got.code != want {
 			t.Fatalf("forwarded SIGTERM: want exit %d, got %d", want, got.code)
 		}
@@ -78,6 +96,31 @@ func TestInvokeForwardsSIGTERM(t *testing.T) {
 	if err := syscall.Kill(childPID, 0); err == nil {
 		t.Fatalf("secret-bearing child pid %d still running", childPID)
 	}
+}
+
+func buildSignalAwareHelper(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	body := `package main
+import ("os"; "os/signal"; "strconv"; "syscall")
+func main() {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGQUIT)
+	_ = os.WriteFile(os.Args[1], []byte(strconv.Itoa(os.Getpid())), 0600)
+	<-ch
+	os.Exit(128 + int(syscall.SIGQUIT))
+}
+`
+	if err := os.WriteFile(src, []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(dir, "signal-aware")
+	cmd := exec.Command("go", "build", "-buildvcs=false", "-o", bin, src)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("helper build: %v\n%s", err, out)
+	}
+	return bin
 }
 
 func buildTermSelfHelper(t *testing.T) string {

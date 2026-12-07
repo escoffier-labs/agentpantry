@@ -297,10 +297,40 @@ func TestCacheCommitsOnlyAfterEveryGetSucceeds(t *testing.T) {
 	if r.cache["a"].value != "secret" || r.cache["a"].version != "1" || len(r.cache) != 1 {
 		t.Fatal("partial cache committed")
 	}
+	if f.gets != 3 {
+		t.Fatalf("expected initial fetch, changed-item fetch, and failed second fetch, got %d", f.gets)
+	}
 	f.fail = ""
 	f.values["b"] = `{"label":"password","value":"second"}`
 	if got := poll(t, r, now); got["API"] != "changed" || got["SECOND"] != "second" {
 		t.Fatal("retry did not fetch full inventory")
+	}
+	if f.gets != 4 {
+		t.Fatalf("retry should resume at uncached item, got %d total gets", f.gets)
+	}
+}
+
+func TestFailedPollRetainsFetchedItemsOnlyAsPending(t *testing.T) {
+	r, f, now := fixture(t)
+	poll(t, r, now)
+	f.list = `[{"id":"a","title":"API","tags":["agentpantry"],"version":2},{"id":"b","title":"SECOND","tags":["agentpantry"],"version":1}]`
+	f.values["a"] = `{"label":"password","value":"changed"}`
+	f.fail = "b"
+	*now = now.Add(301 * time.Second)
+	if ss, err := r.ReadSecrets(context.Background()); err == nil || ss != nil {
+		t.Fatal("failed poll returned partial result")
+	}
+	if r.cache["a"].version != "1" || r.inventory["API"] != "secret" {
+		t.Fatal("failed poll committed inventory")
+	}
+	f.fail = ""
+	f.values["b"] = `{"label":"password","value":"second"}`
+	*now = now.Add(301 * time.Second)
+	if _, err := r.ReadSecrets(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if f.gets != 4 {
+		t.Fatalf("expected one pending fetch reused, gets=%d", f.gets)
 	}
 }
 

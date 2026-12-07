@@ -61,7 +61,11 @@ what is explicitly out of scope.
   environment. It never writes values to a staging file and adds no network
   listener. Loader and interpreter variables (`PATH`, `LD_PRELOAD`,
   `NODE_OPTIONS`, `PYTHONPATH`, and similar) are refused so a synced name
-  cannot hijack the child. On Unix, SIGINT and SIGTERM to the wrapper are
+  cannot hijack the child. `HOME`, names ending in `_PROXY`, the git and SSH
+  helper variables and the CA bundle variables are refused for the same
+  reason: they redirect what the child executes, where it connects or which
+  certificates it trusts. On Unix, SIGINT, SIGTERM, SIGHUP and SIGQUIT to the
+  wrapper are
   forwarded to the child so a signaled wrapper does not leave a secret-bearing
   process running. On Windows, signals are not forwarded. Handshake, PSK, and
   frame crypto are unchanged.

@@ -152,6 +152,7 @@ type Reader struct {
 	run         invoke
 	vault       string
 	cache       map[string]entry
+	pending     map[string]entry
 	inventory   map[string]string
 	absent      map[string]bool
 	owners      map[string]string
@@ -279,6 +280,23 @@ func (r *Reader) ReadSecrets(ctx context.Context) ([]secret.Secret, error) {
 		return fail(err)
 	}
 	cache := map[string]entry{}
+	pending := make(map[string]entry, len(r.pending))
+	for _, i := range items {
+		selected := false
+		for _, tag := range i.Tags {
+			if tag == r.Config.Tag {
+				selected = true
+				break
+			}
+		}
+		if !selected {
+			continue
+		}
+		if e, ok := r.pending[i.ID]; ok && e.version == string(i.Version)+i.Updated {
+			pending[i.ID] = e
+		}
+	}
+	r.pending = pending
 	current := map[string]string{}
 	absent := map[string]bool{}
 	titles := map[string]bool{}
@@ -300,16 +318,22 @@ func (r *Reader) ReadSecrets(ctx context.Context) ([]secret.Secret, error) {
 		version := string(i.Version) + i.Updated
 		e, ok := r.cache[i.ID]
 		if !ok || e.version != version {
-			raw, err := r.run(ctx, token, dir, []string{"item", "get", i.ID, "--vault", r.vault, "--fields", "label=" + r.Config.Field, "--reveal", "--format", "json"})
-			if err != nil {
-				return fail(err)
+			e, ok = pending[i.ID]
+			if !ok || e.version != version {
+				raw, err := r.run(ctx, token, dir, []string{"item", "get", i.ID, "--vault", r.vault, "--fields", "label=" + r.Config.Field, "--reveal", "--format", "json"})
+				if err != nil {
+					r.pending = pending
+					return fail(err)
+				}
+				value, err := parseValue(raw, r.Config.Field, r.Config.MaxValueBytes)
+				if err != nil {
+					r.pending = pending
+					return fail(err)
+				}
+				e = entry{version: version, value: value}
 			}
-			value, err := parseValue(raw, r.Config.Field, r.Config.MaxValueBytes)
-			if err != nil {
-				return fail(err)
-			}
-			e = entry{version: version, value: value}
 		}
+		pending[i.ID] = e
 		e.title = i.Title
 		cache[i.ID] = e
 		current[i.Title] = e.value
@@ -344,6 +368,7 @@ func (r *Reader) ReadSecrets(ctx context.Context) ([]secret.Secret, error) {
 		return fail(errLimit)
 	}
 	r.cache = cache
+	r.pending = nil
 	r.inventory = current
 	r.absent = absent
 	r.owners = owners

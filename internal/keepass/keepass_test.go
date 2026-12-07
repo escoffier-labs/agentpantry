@@ -144,6 +144,72 @@ func TestReadSecretsCachesOnUnchangedMtime(t *testing.T) {
 	}
 }
 
+func TestReadSecretsSkipsRecycleBinSubtree(t *testing.T) {
+	// A bin that was switched off still holds what was deleted into it.
+	for name, enabled := range map[string]bool{"bin enabled": true, "bin disabled": false} {
+		t.Run(name, func(t *testing.T) { testRecycleBinSkipped(t, enabled) })
+	}
+}
+
+func testRecycleBinSkipped(t *testing.T, enabled bool) {
+	dir := t.TempDir()
+	key := filepath.Join(dir, "vault.key")
+	if err := os.WriteFile(key, []byte(testKeyMaterial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	creds, err := gokeepasslib.NewKeyDataCredentials([]byte(testKeyMaterial))
+	if err != nil {
+		t.Fatal(err)
+	}
+	makeEntry := func(title, password string) gokeepasslib.Entry {
+		e := gokeepasslib.NewEntry()
+		e.Values = append(e.Values,
+			gokeepasslib.ValueData{Key: "Title", Value: gokeepasslib.V{Content: title}},
+			gokeepasslib.ValueData{Key: "Password", Value: gokeepasslib.V{Content: password, Protected: w.NewBoolWrapper(true)}},
+		)
+		e.Tags = "agentpantry"
+		return e
+	}
+	bin := gokeepasslib.NewGroup()
+	bin.Name = "Recycle Bin"
+	bin.UUID = gokeepasslib.NewUUID()
+	nested := gokeepasslib.NewGroup()
+	nested.Name = "Nested deleted"
+	nested.Entries = []gokeepasslib.Entry{makeEntry("SAME", "deleted")}
+	bin.Groups = []gokeepasslib.Group{nested}
+	root := gokeepasslib.NewGroup()
+	root.Name = "Root"
+	root.Groups = []gokeepasslib.Group{bin}
+	live := gokeepasslib.NewGroup()
+	live.Name = "Live"
+	live.Entries = []gokeepasslib.Entry{makeEntry("SAME", "current")}
+	db := gokeepasslib.NewDatabase(gokeepasslib.WithDatabaseKDBXVersion41())
+	db.Credentials = creds
+	db.Content.Meta.RecycleBinEnabled = w.NewBoolWrapper(enabled)
+	db.Content.Meta.RecycleBinUUID = bin.UUID
+	db.Content.Root = &gokeepasslib.RootData{Groups: []gokeepasslib.Group{root, live}}
+	if err := db.LockProtectedEntries(); err != nil {
+		t.Fatal(err)
+	}
+	vault := filepath.Join(dir, "vault.kdbx")
+	f, err := os.Create(vault)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gokeepasslib.NewEncoder(f).Encode(db); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	r := &Reader{Path: vault, Keyfile: key, Tag: "agentpantry"}
+	got, err := r.ReadSecrets(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != "SAME" || got[0].Value != "current" {
+		t.Fatalf("recycle bin entry or subtree was exported: %+v", got)
+	}
+}
+
 func TestReadSecretsWrongKeyErrors(t *testing.T) {
 	dir := t.TempDir()
 	vault, _ := writeTestVault(t, dir, "", []testEntry{{"A", "v", "agentpantry"}})

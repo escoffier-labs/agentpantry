@@ -235,7 +235,7 @@ flowchart LR
 
 ### Inject secrets into one process
 
-`agentpantry run -- <command>` reads the synced secrets, applies the deny-wins `[secret_names]` policy, and starts the command with the permitted values in its environment. Nothing is written to a staging file. Loader variables such as `PATH` and `LD_PRELOAD` are refused.
+`agentpantry run -- <command>` reads the synced secrets, applies the deny-wins `[secret_names]` policy, and starts the command with the permitted values in its environment. Nothing is written to a staging file. Loader variables such as `PATH` and `LD_PRELOAD` are refused, as are `HOME`, proxy variables and the git, SSH and CA bundle overrides ([full list](docs/operating.md)).
 
 Source: `cmd/agentpantry/run.go`, `internal/runenv/runenv.go`
 

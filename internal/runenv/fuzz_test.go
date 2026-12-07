@@ -32,6 +32,9 @@ func FuzzPlanDenyWins(f *testing.F) {
 	f.Add("x", "y", "", "")
 	f.Add("path", "/bin", "", "")
 	f.Add("ld_preload", "x.so", "", "")
+	f.Add("ld ", "0", "0", "0") // reserved once sanitized, but not on the allow list
+	f.Add("home", "x", "", "home")
+	f.Add("https_proxy", "http://p", "", "")
 	f.Fuzz(func(t *testing.T, name, value, allowRaw, denyRaw string) {
 		if name == "" || strings.IndexByte(name, 0) >= 0 {
 			return
@@ -46,8 +49,16 @@ func FuzzPlanDenyWins(f *testing.F) {
 			}
 			return
 		}
-		if env, serr := SanitizeEnvName(name); serr == nil && ReservedEnvName(env) {
-			t.Fatalf("reserved env %s was injected from %q", env, name)
+		// A secret the policy leaves out is never planned, so a reserved name
+		// is only a failure when it reaches the output or when a permitted
+		// secret that maps to one did not stop the plan.
+		for _, b := range bindings {
+			if ReservedEnvName(b.EnvVar) {
+				t.Fatalf("reserved env %s was injected from %q", b.EnvVar, name)
+			}
+		}
+		if env, serr := SanitizeEnvName(name); serr == nil && ReservedEnvName(env) && pol.Permit(name) {
+			t.Fatalf("Plan accepted permitted secret %q, which maps to reserved env %s", name, env)
 		}
 		if !pol.Permit(name) && len(bindings) != 0 {
 			t.Fatalf("denied secret %q was injected: %+v", name, bindings)

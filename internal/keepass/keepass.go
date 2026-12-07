@@ -24,10 +24,12 @@ type Reader struct {
 	PassFile string // optional file holding the DB password (password+keyfile vaults)
 	Tag      string // only entries carrying this tag are exported
 
-	mu      sync.Mutex
-	lastMod time.Time
-	cached  []secret.Secret
-	decodes int // decrypt count, observed by tests
+	mu       sync.Mutex
+	lastMod  time.Time
+	lastSize int64
+	cached   []secret.Secret
+	loaded   bool
+	decodes  int // decrypt count, observed by tests
 }
 
 // Kind names this source in collision reports.
@@ -44,8 +46,8 @@ func (r *Reader) ReadSecrets(ctx context.Context) ([]secret.Secret, error) {
 	if err != nil {
 		return nil, fmt.Errorf("keepass vault %s: %w", r.Path, err)
 	}
-	mod := info.ModTime()
-	if r.cached != nil && mod.Equal(r.lastMod) {
+	mod, size := info.ModTime(), info.Size()
+	if r.loaded && mod.Equal(r.lastMod) && size == r.lastSize {
 		return r.cached, nil
 	}
 	secrets, err := r.read()
@@ -54,6 +56,8 @@ func (r *Reader) ReadSecrets(ctx context.Context) ([]secret.Secret, error) {
 	}
 	r.cached = secrets
 	r.lastMod = mod
+	r.lastSize = size
+	r.loaded = true
 	return secrets, nil
 }
 
@@ -78,8 +82,9 @@ func (r *Reader) read() ([]secret.Secret, error) {
 	}
 	var out []secret.Secret
 	seen := map[string]bool{}
+	meta := db.Content.Meta
 	for _, g := range db.Content.Root.Groups {
-		if err := collect(g, r.Tag, seen, &out); err != nil {
+		if err := collect(g, r.Tag, seen, &out, meta.RecycleBinUUID); err != nil {
 			return nil, err
 		}
 	}
@@ -104,7 +109,13 @@ func (r *Reader) credentials() (*gokeepasslib.DBCredentials, error) {
 	return gokeepasslib.NewPasswordAndKeyDataCredentials(strings.TrimRight(string(passRaw), "\r\n"), keyData)
 }
 
-func collect(g gokeepasslib.Group, tag string, seen map[string]bool, out *[]secret.Secret) error {
+// collect skips the recycle bin group whether or not the bin is still enabled:
+// turning the bin off leaves entries already deleted into it in place, and a
+// vault written without the enabled flag decodes as disabled.
+func collect(g gokeepasslib.Group, tag string, seen map[string]bool, out *[]secret.Secret, recycleUUID gokeepasslib.UUID) error {
+	if !recycleUUID.IsZero() && g.UUID.Compare(recycleUUID) {
+		return nil
+	}
 	for _, e := range g.Entries {
 		if !hasTag(e.Tags, tag) {
 			continue
@@ -122,7 +133,7 @@ func collect(g gokeepasslib.Group, tag string, seen map[string]bool, out *[]secr
 		*out = append(*out, secret.Secret{Name: title, Value: e.GetPassword()})
 	}
 	for _, sub := range g.Groups {
-		if err := collect(sub, tag, seen, out); err != nil {
+		if err := collect(sub, tag, seen, out, recycleUUID); err != nil {
 			return err
 		}
 	}
