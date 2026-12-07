@@ -314,6 +314,31 @@ The command prints the plan and exits 0 when `config_readiness` is `ready`, or 1
 with the problems listed when it is not. `--json` without `--dry-run` is
 rejected.
 
+### Recover a missing receipt tip
+
+If a nonempty receipt log loses its tip, `receipts verify` fails and the source
+or sink warns that it could not write a receipt. The log stays intact and no
+replacement tip is signed. An interrupted tip update can leave a signed tip
+one record behind. Verification accepts that state when the tip matches the
+preceding hash, and the next append advances the tip.
+
+Stop the source or sink that writes the log before recovery. The default log
+is `receipts.jsonl` beside its config. An explicit `[receipts]` `path` is used
+as supplied, so a relative path is resolved from the process's working
+directory. For a log ending in `.jsonl`, replace that suffix with `.head` to
+find its tip. For any other name, append `.head`.
+
+- To resume the existing chain, preserve the damaged files and restore the log
+  and its matching tip together from a trusted backup. Keep both files at mode
+  `0600`. Run `agentpantry receipts verify --config CONFIG --path LOG` with the
+  actual config and absolute log path, and check the expected receipt count
+  before restarting the writer.
+- To resume recording without a trusted pair, leave the damaged files in place
+  and set `path` under `[receipts]` to a fresh absolute log path. Choose a path
+  where both the log and its derived tip are absent. Keep `enabled = true`
+  and restart the source or sink with that config. Its next successful
+  nonempty sync starts a separate chain.
+
 ## Reliability
 
 A TCP source reconnects automatically with capped backoff (1s up to 30s) if the

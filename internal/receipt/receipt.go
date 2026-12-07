@@ -252,7 +252,7 @@ func (l *Log) Append(event string, p wire.Payload) error {
 	if hasTip && tip.Seq > lastSeq {
 		return fmt.Errorf("receipt tip seq %d is ahead of log seq %d (log truncated?)", tip.Seq, lastSeq)
 	}
-	if !hasTip && lastSeq == 0 {
+	if !hasTip {
 		if err := writeTip(HeadPath(l.Path), macKey, 0, GenesisPrev); err != nil {
 			return err
 		}
@@ -354,6 +354,10 @@ func lastState(path string) (string, int, tipFile, bool, error) {
 	}
 	tip, tipErr := readTip(HeadPath(path))
 	if errors.Is(tipErr, os.ErrNotExist) {
+		// A blank final line is an empty slice. Only an empty or missing log returns nil.
+		if line != nil {
+			return "", 0, tip, false, errors.New("receipt tip missing")
+		}
 		return prev, logSeq, tip, false, nil
 	}
 	if tipErr != nil {

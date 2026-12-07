@@ -1,6 +1,7 @@
 package receipt
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -404,6 +405,52 @@ func TestAppendRefusesWhenTipAheadOfLog(t *testing.T) {
 	}
 	if _, err := Verify(log.Path, log.Key); err == nil {
 		t.Fatal("truncated log must still fail verify")
+	}
+}
+
+func TestAppendRefusesNonemptyLogWithoutTip(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		suffix string
+	}{
+		{name: "valid log"},
+		{name: "blank final line", suffix: "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := testLog(t, time.Unix(12, 0).UTC())
+			p := testPayload()
+			if err := log.Append(EventSend, p); err != nil {
+				t.Fatal(err)
+			}
+			original, err := os.ReadFile(log.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.suffix != "" {
+				original = append(original, tc.suffix...)
+				if err := os.WriteFile(log.Path, original, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tipPath := HeadPath(log.Path)
+			if err := os.Remove(tipPath); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := log.Append(EventSend, p); err == nil || !strings.Contains(err.Error(), "tip missing") {
+				t.Errorf("append must report the missing tip, got %v", err)
+			}
+			after, err := os.ReadFile(log.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after, original) {
+				t.Error("append changed the original log")
+			}
+			if _, err := os.Lstat(tipPath); !os.IsNotExist(err) {
+				t.Errorf("tip must remain absent, got %v", err)
+			}
+		})
 	}
 }
 
