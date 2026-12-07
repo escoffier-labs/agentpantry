@@ -342,3 +342,55 @@ func TestOversizedBrowserBaselineBlocksSend(t *testing.T) {
 		t.Fatal("oversized state reached the stream")
 	}
 }
+
+func TestReconnectDiscardsBrowserKeysFromRejectedState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	cookies := &partialCookieReader{cookies: []cookie.Cookie{{Host: "github.com", Name: "a", Path: "/"}}}
+	storage := &staticStorage{items: []webstorage.Item{{Origin: "https://github.com", Key: "a"}}}
+	s := newStorageSyncer(t, storage, new([]int))
+	s.StatePath, s.Binding = path, testBinding(t, path)
+	s.Vaults = []CookieReader{cookies}
+	t.Cleanup(func() { _ = s.Close() })
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := state.Save(path, state.State{Binding: bindingPtr(testBinding(t, path+".other"))}); err != nil {
+		t.Fatal(err)
+	}
+	cookies.cookies, storage.items = nil, nil
+	s.Reset()
+	s.AfterPayload = func(p wire.Payload) {
+		if len(p.Storage.Deletes) != 0 || len(p.Cookies.Deletes) != 0 {
+			t.Error("rejected state authorized browser deletes")
+		}
+	}
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCookieReaderRemovedBeforeConfirmation(t *testing.T) {
+	c := cookie.Cookie{Host: "github.com", Name: "a", Path: "/"}
+	s := newStorageSyncer(t, &staticStorage{}, new([]int))
+	s.Vaults = []CookieReader{&partialCookieReader{cookies: []cookie.Cookie{c}}}
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	s.Vaults = nil
+	s.Reset()
+	var deletes []string
+	s.AfterPayload = func(p wire.Payload) { deletes = append(deletes, p.Cookies.Deletes...) }
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(deletes) != 0 {
+		t.Fatal("removing the reader was treated as confirmation of deletion")
+	}
+	s.Policy.Deny = []string{"github.com"}
+	if err := s.SyncOnce(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(deletes, []string{cookie.Key(c)}) {
+		t.Fatal("explicit policy denial did not revoke the retained cookie")
+	}
+}

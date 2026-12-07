@@ -153,10 +153,13 @@ func (s *Syncer) loadBaseline() {
 	if s.StatePath == "" {
 		return
 	}
+	// Only a matching state file may restore browser deletion authority here.
+	s.cookieKeys = nil
+	s.storageKeys = nil
 	st, err := state.Load(s.StatePath)
 	s.stateUsable = err == nil
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "agentpantry: warning: source state %q could not be loaded; no secret deletion baseline\n", s.StatePath)
+		fmt.Fprintf(os.Stderr, "agentpantry: warning: source state %q could not be loaded; no secret deletion baseline or browser deletion baseline\n", s.StatePath)
 		s.diskState = state.State{}
 		return
 	}
@@ -164,7 +167,7 @@ func (s *Syncer) loadBaseline() {
 		if _, statErr := os.Stat(s.StatePath); !os.IsNotExist(statErr) {
 			s.stateUsable = false
 			if !s.bindingMismatchWarned {
-				fmt.Fprintf(os.Stderr, "agentpantry: warning: source state %q identity binding mismatch; no secret deletion baseline\n", s.StatePath)
+				fmt.Fprintf(os.Stderr, "agentpantry: warning: source state %q identity binding mismatch; no secret deletion baseline or browser deletion baseline\n", s.StatePath)
 				s.bindingMismatchWarned = true
 			}
 		}
@@ -297,7 +300,7 @@ func (s *Syncer) SyncOnce(ctx context.Context) error {
 	cookieKeys, cookieDeletes := reconcileBrowserKeys(s.cookieKeys, curCookies.Cookies, s.prev.Cookies, func(key string) bool {
 		host, _, _ := strings.Cut(key, "\x00")
 		_, skipped := unreadable[key]
-		return !skipped || !s.Policy.Permit(host)
+		return !s.Policy.Permit(host) || (len(s.Vaults) > 0 && !skipped)
 	})
 	cookieDiff := curCookies.DiffFrom(s.prev)
 	cookieDiff.Deletes = cookieDeletes

@@ -142,7 +142,7 @@ Each resolved config has its own state file: `profiles/a.toml` uses
 `profiles/a.toml.state.json` and `profiles/b.toml` uses
 `profiles/b.toml.state.json`. Files contain status counters, timestamps, the
 identity binding, exported secret names, recent secret deletion tombstones,
-and keys for exported browser entries awaiting resolution. A cookie key contains
+and identifiers for every exported browser entry whose deletion has not been sent. A cookie key contains
 its host, name, and path. A localStorage key contains its exact origin and key
 name. Cookie, localStorage, and secret values are absent from the file. The
 source writes it atomically with mode 0600. Keep the same config path and state
@@ -165,7 +165,9 @@ the owner and existing DACL, permitting only the current user, SYSTEM and
 Administrators. A pre-existing broader ACL is rejected.
 
 The browser deletion baseline includes keys from successful sends until a
-delete is sent. An unreadable cookie slot stays in the baseline. An omitted
+delete is sent. An unreadable cookie slot stays in the baseline. If no cookie
+reader is configured, the source can still revoke a denied domain, but it
+cannot confirm that a permitted cookie has been deleted. An omitted
 localStorage key stays in the baseline while any configured storage reader
 lacks full coverage of its origin. A later complete observation of absence or
 a domain policy denial can delete a tracked entry after reconnect or restart.
