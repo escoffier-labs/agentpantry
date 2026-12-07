@@ -24,9 +24,9 @@ what is explicitly out of scope.
   names or their `allow` and `deny` keys. For other unknown keys, the typo
   check folds case and removes `-` and `_` from the first dotted component,
   then rejects names within two edits of either policy
-  section name. It also rejects unknown keys with a component containing a
-  policy word such as `allow`, `denylist`, or `blocked` after splitting the
-  component on `-` and `_`. The `[tailnet]` and `[onepassword]` tables have
+  section name. It also splits each unknown key component on `-` and `_`
+  and rejects the key if a resulting word exactly matches a policy word such as
+  `allow`, `denylist`, or `blocked`. The `[tailnet]` and `[onepassword]` tables have
   their own checks. A list under an unrelated unknown key such as
   `[cookies] exclude` still receives a warning from `doctor`.
   Domain entries use lowercase ASCII host names with labels of letters,

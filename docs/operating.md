@@ -337,12 +337,15 @@ Windows. A non-default config uses `agentpantry-<role>-<name>-<hash>`, with
 config filename and `<hash>` from the cleaned absolute config path.
 
 Before enabling the new unit or registering the new task after an upgrade,
-check the old role-based entry for the same config path. On systemd, inspect
-`ExecStart` and disable and remove the old unit if it runs that config. The
+check which config the old role-based entry starts and whether you still
+need that service. In v0.8.0, the installer took the role from the selected
+config but wrote the default config path into the unit or task. On systemd,
+inspect `ExecStart`. Disable and remove the old unit if it duplicates the
+new one. The
 installer prints the cleanup commands when it recognizes a matching legacy
 unit. On Windows, use the printed `schtasks /query` command to inspect the
-legacy task action. Retire the task only if it runs the same config. The
-default config may still use the old role-based entry.
+legacy task action. Keep the role-based entry if it still serves the default
+config. Retire it only after confirming it is redundant or no longer needed.
 
 ## Release packaging
 

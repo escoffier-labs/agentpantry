@@ -23,7 +23,9 @@
   use pinned tool versions with the project's Go toolchain. (#115)
 - `install-service` gives a non-default config a systemd user unit or Windows
   task name based on its filename and absolute path. Before starting the new
-  unit or task, check whether the old role-based entry runs the same config.
+  unit or task, check whether the old role-based entry is still needed.
+  In v0.8.0 that entry used the default config path even when the installer
+  received a different path.
   See the [service upgrade instructions](docs/operating.md#service-installation-and-upgrades).
   (#120)
 
@@ -41,10 +43,11 @@
   still-selected items. The snapshot updates only after a successful poll.
   On Unix, `run` also forwards SIGHUP and SIGQUIT to the child. (#120)
 - SQLite connections opened through the shared URI helpers wait up to 5 seconds
-  on busy locks. The sidecar reuses prepared write statements. The sink listener
-  retries accept errors with backoff and waits up to 30 seconds for handlers
-  during shutdown. Private atomic writes try to sync the parent directory after
-  rename on non-Windows platforms. (#121)
+  on busy locks. The sidecar prepares each write statement once per transaction
+  and reuses it across rows.
+  The sink listener retries accept errors with backoff and gives handlers
+  up to 30 seconds to finish during shutdown. On non-Windows platforms,
+  private atomic writes try to sync the parent directory after rename. (#121)
 
 ## v0.8.0 - 2026-11-18
 
