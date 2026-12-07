@@ -2,10 +2,12 @@ package surface
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/escoffier-labs/agentpantry/internal/cookie"
 	_ "modernc.org/sqlite"
@@ -23,6 +25,71 @@ func countRows(t *testing.T, path string) int {
 		t.Fatal(err)
 	}
 	return n
+}
+
+func TestSidecarWriterWaitsForReader(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sidecar.db")
+	writer, err := NewSidecar(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if err := writer.Apply(cookie.Diff{Upserts: []cookie.Cookie{{Host: "a.com", Name: "x", Path: "/", Value: "old"}}}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	tx, err := reader.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	var value string
+	if err := tx.QueryRow(`SELECT value FROM cookies WHERE host='a.com'`).Scan(&value); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- writer.Apply(cookie.Diff{Upserts: []cookie.Cookie{{Host: "b.com", Name: "y", Path: "/", Value: "new"}}})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("writer unexpectedly completed while reader held transaction: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("writer commit while reader held transaction: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("writer did not complete after reader released transaction")
+	}
+}
+
+func BenchmarkSidecarApply(b *testing.B) {
+	path := filepath.Join(b.TempDir(), "sidecar.db")
+	s, err := NewSidecar(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	upserts := make([]cookie.Cookie, 5000)
+	for j := range upserts {
+		upserts[j] = cookie.Cookie{Host: "example.com", Name: fmt.Sprintf("cookie-%d", j), Path: "/", Value: "value"}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := s.Apply(cookie.Diff{Upserts: upserts}); err != nil {
+			b.Fatal(err)
+		}
+	}
 }
 
 func TestSidecarApplyUpsertThenDelete(t *testing.T) {

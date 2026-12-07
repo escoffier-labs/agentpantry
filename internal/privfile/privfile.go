@@ -49,5 +49,6 @@ func Write(path string, data []byte) error {
 		return err
 	}
 	renamed = true
+	syncParentDir(dir)
 	return nil
 }

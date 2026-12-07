@@ -15,6 +15,7 @@ func FuzzReadOnlyDSN(f *testing.F) {
 	f.Add(`C:sidecar.db`)
 	f.Fuzz(func(t *testing.T, path string) {
 		_, _ = ReadOnlyDSN(path)
+		_, _ = ReadWriteDSN(path)
 		dsn, err := readOnlyDSN(path, "windows")
 		_, _ = readOnlyDSN(path, "linux")
 		if err != nil {

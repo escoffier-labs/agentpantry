@@ -1,8 +1,8 @@
 // Package sqluri builds SQLite URI DSNs for modernc.org/sqlite.
 //
-// modernc only forwards query parameters such as mode=ro to SQLite when the
-// DSN begins with "file:". A plain filesystem path with "?mode=ro" has the
-// query stripped before open, so the handle is writable despite the suffix.
+// modernc only forwards query parameters such as mode=ro and _pragma to SQLite
+// when the DSN begins with "file:". Plain filesystem paths have their queries
+// stripped before open, so a mode=ro suffix would not make the handle read-only.
 package sqluri
 
 import (
@@ -27,6 +27,12 @@ func ReadOnlyDSN(path string) (string, error) {
 	return readOnlyDSN(path, runtime.GOOS)
 }
 
+// ReadWriteDSN returns a file: URI DSN for read-write access with a 5 second
+// SQLite busy timeout.
+func ReadWriteDSN(path string) (string, error) {
+	return readWriteDSN(path, runtime.GOOS)
+}
+
 func readOnlyDSN(path, goos string) (string, error) {
 	if goos == "windows" && isWindowsDriveRelative(path) {
 		if runtime.GOOS != "windows" {
@@ -40,13 +46,38 @@ func readOnlyDSN(path, goos string) (string, error) {
 	}
 
 	u := fileURL(path, goos)
-	u.RawQuery = "mode=ro"
+	u.RawQuery = "mode=ro&_pragma=busy_timeout(5000)"
+	return u.String(), nil
+}
+
+func readWriteDSN(path, goos string) (string, error) {
+	if goos == "windows" && isWindowsDriveRelative(path) {
+		if runtime.GOOS != "windows" {
+			return "", fmt.Errorf("windows drive-relative path %q cannot be resolved correctly on %s", path, runtime.GOOS)
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return "", fmt.Errorf("resolve windows drive-relative path %q: %w", path, err)
+		}
+		path = abs
+	}
+	u := fileURL(path, goos)
+	u.RawQuery = "_pragma=busy_timeout(5000)"
 	return u.String(), nil
 }
 
 // OpenReadOnly opens path with modernc.org/sqlite in URI read-only mode.
 func OpenReadOnly(path string) (*sql.DB, error) {
 	dsn, err := ReadOnlyDSN(path)
+	if err != nil {
+		return nil, err
+	}
+	return sql.Open("sqlite", dsn)
+}
+
+// OpenReadWrite opens path with the configured busy timeout.
+func OpenReadWrite(path string) (*sql.DB, error) {
+	dsn, err := ReadWriteDSN(path)
 	if err != nil {
 		return nil, err
 	}
