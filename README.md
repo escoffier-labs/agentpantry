@@ -222,6 +222,8 @@ Source: `internal/surface/netscape.go`, `internal/surface/storagestate.go`, `int
 
 With `[receipts] enabled = true`, each send or apply appends one JSON line to a hash-chained log with an HMAC bound to the pre-shared key. Receipts hold counts and a digest, never values. `agentpantry receipts verify` walks the chain.
 
+Before appending to a nonempty log, the writer authenticates its tip and tail. If either file is damaged or the tip is missing, follow the [receipt recovery steps](docs/operating.md#recover-a-missing-receipt-tip).
+
 Source: `internal/receipt/receipt.go`
 
 Files the sink writes for the sidecar, secrets, adapters, and receipts are mode `0600`.

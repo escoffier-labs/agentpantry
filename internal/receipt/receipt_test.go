@@ -1,6 +1,7 @@
 package receipt
 
 import (
+	"bytes"
 	"encoding/hex"
 	"encoding/json"
 	"os"
@@ -238,7 +239,7 @@ func TestVerifyAcceptsOldKeyDuringRotation(t *testing.T) {
 	newKey[31] = 0x01
 	log.Key = newKey
 	log.Now = func() time.Time { return time.Unix(4, 0).UTC() }
-	if err := log.Append(EventSend, testPayload()); err != nil {
+	if err := log.Append(EventSend, testPayload(), old); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Verify(log.Path, newKey, old); err != nil {
@@ -404,6 +405,205 @@ func TestAppendRefusesWhenTipAheadOfLog(t *testing.T) {
 	}
 	if _, err := Verify(log.Path, log.Key); err == nil {
 		t.Fatal("truncated log must still fail verify")
+	}
+}
+
+func TestAppendRefusesNonemptyLogWithoutTip(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		suffix string
+	}{
+		{name: "valid log"},
+		{name: "blank final line", suffix: "\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := testLog(t, time.Unix(12, 0).UTC())
+			p := testPayload()
+			if err := log.Append(EventSend, p); err != nil {
+				t.Fatal(err)
+			}
+			original, err := os.ReadFile(log.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.suffix != "" {
+				original = append(original, tc.suffix...)
+				if err := os.WriteFile(log.Path, original, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tipPath := HeadPath(log.Path)
+			if err := os.Remove(tipPath); err != nil {
+				t.Fatal(err)
+			}
+
+			if err := log.Append(EventSend, p); err == nil || !strings.Contains(err.Error(), "tip missing") {
+				t.Errorf("append must report the missing tip, got %v", err)
+			}
+			after, err := os.ReadFile(log.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(after, original) {
+				t.Error("append changed the original log")
+			}
+			if _, err := os.Lstat(tipPath); !os.IsNotExist(err) {
+				t.Errorf("tip must remain absent, got %v", err)
+			}
+		})
+	}
+}
+
+func TestAppendRejectsInvalidReceiptState(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*testing.T, *Log, []byte)
+		want string
+	}{
+		{
+			name: "invalid tip authentication",
+			edit: func(t *testing.T, log *Log, raw []byte) {
+				tip, err := readTip(HeadPath(log.Path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, err := json.Marshal(tipFile{Seq: tip.Seq, Hash: tip.Hash, Sig: GenesisPrev})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeReceiptFixture(t, HeadPath(log.Path), body)
+			},
+			want: "tip signature",
+		},
+		{
+			name: "current tip points to a different hash",
+			edit: func(t *testing.T, log *Log, raw []byte) {
+				writeReceiptTipFixture(t, log, 2, GenesisPrev)
+			},
+			want: "tip mismatch",
+		},
+		{
+			name: "lagging tip points to a different hash",
+			edit: func(t *testing.T, log *Log, raw []byte) {
+				writeReceiptTipFixture(t, log, 1, GenesisPrev)
+			},
+			want: "tip mismatch",
+		},
+		{
+			name: "tip more than one record behind",
+			edit: func(t *testing.T, log *Log, raw []byte) {
+				writeReceiptTipFixture(t, log, 0, GenesisPrev)
+			},
+			want: "tip mismatch",
+		},
+		{
+			name: "tail fails authentication in crash window",
+			edit: func(t *testing.T, log *Log, raw []byte) {
+				first, tail, _ := bytes.Cut(raw, []byte("\n"))
+				writeReceiptTipFixture(t, log, 1, recordHash(first))
+				changedTail := bytes.Replace(tail, []byte(EventSend), []byte(EventApply), 1)
+				writeReceiptFixture(t, log.Path, bytes.Join([][]byte{first, changedTail}, []byte("\n")))
+			},
+			want: "signature mismatch",
+		},
+		{
+			name: "tail no longer links to preceding bytes",
+			edit: func(t *testing.T, log *Log, raw []byte) {
+				first, tail, _ := bytes.Cut(raw, []byte("\n"))
+				writeReceiptTipFixture(t, log, 1, recordHash(first))
+				writeReceiptFixture(t, log.Path, bytes.Join([][]byte{first, tail}, []byte(" \n")))
+			},
+			want: "prev_hash mismatch",
+		},
+		{
+			name: "blank final line with valid genesis tip",
+			edit: func(t *testing.T, log *Log, raw []byte) {
+				writeReceiptTipFixture(t, log, 0, GenesisPrev)
+				writeReceiptFixture(t, log.Path, append(raw, '\n'))
+			},
+			want: "empty line",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := testLog(t, time.Unix(12, 0).UTC())
+			p := testPayload()
+			for i := 0; i < 2; i++ {
+				if err := log.Append(EventSend, p); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tc.edit(t, log, readReceiptFixture(t, log.Path))
+			headPath := HeadPath(log.Path)
+			beforeLog := readReceiptFixture(t, log.Path)
+			beforeTip := readReceiptFixture(t, headPath)
+			if err := log.Append(EventSend, p); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("Append: got %v, want %q", err, tc.want)
+			}
+			if !bytes.Equal(beforeLog, readReceiptFixture(t, log.Path)) {
+				t.Error("Append changed the log")
+			}
+			if !bytes.Equal(beforeTip, readReceiptFixture(t, headPath)) {
+				t.Error("Append changed the tip")
+			}
+		})
+	}
+}
+
+func TestAppendGenesisStates(t *testing.T) {
+	for _, state := range []string{"zero-byte log", "interrupted genesis", "first-record crash window"} {
+		t.Run(state, func(t *testing.T) {
+			log := testLog(t, time.Unix(12, 0).UTC())
+			p := testPayload()
+			want := 1
+			switch state {
+			case "zero-byte log":
+				writeReceiptFixture(t, log.Path, nil)
+			case "interrupted genesis":
+				writeReceiptTipFixture(t, log, 0, GenesisPrev)
+			case "first-record crash window":
+				if err := log.Append(EventSend, p); err != nil {
+					t.Fatal(err)
+				}
+				writeReceiptTipFixture(t, log, 0, GenesisPrev)
+				if n, err := Verify(log.Path, log.Key); err != nil || n != 1 {
+					t.Fatalf("first-record crash window: Verify = %d, %v", n, err)
+				}
+				want = 2
+			}
+			if err := log.Append(EventSend, p); err != nil {
+				t.Fatal(err)
+			}
+			if n, err := Verify(log.Path, log.Key); err != nil || n != want {
+				t.Fatalf("Verify = %d, %v, want %d receipts", n, err, want)
+			}
+		})
+	}
+}
+
+func readReceiptFixture(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func writeReceiptFixture(t *testing.T, path string, raw []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeReceiptTipFixture(t *testing.T, log *Log, seq int, hash string) {
+	t.Helper()
+	key, err := DeriveMACKey(log.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeTip(HeadPath(log.Path), key, seq, hash); err != nil {
+		t.Fatal(err)
 	}
 }
 
