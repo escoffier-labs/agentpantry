@@ -1,5 +1,7 @@
 # Repository Guidance
 
+For a short build, test, layout, and gotcha summary, see [docs/agent-context.md](docs/agent-context.md).
+
 Go 1.27.4 single-module CLI (`agentpantry`) that syncs browser cookies and named secrets from a daily-driver machine (source role) to an agent machine (sink role) over an encrypted byte stream. Single binary, role chosen by subcommand. Default branch is `master`.
 
 ## Definition of Done
