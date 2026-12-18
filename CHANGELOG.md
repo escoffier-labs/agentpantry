@@ -14,8 +14,23 @@
 - `run` reserves more environment names, including `HOME`, Git and SSH helper
   variables, CA bundle overrides, and names ending in `_PROXY`. (#120)
 
+### Added
+
+- `install-service` on Windows registers the logon task itself through
+  `schtasks /create /xml`: current user, not elevated, restart on failure
+  (three attempts, one minute apart), no execution time limit, hidden. Task
+  names are unchanged, so installing replaces an existing task. The Windows
+  path has not yet been run on a Windows host.
+- `install-service -print` prints the systemd unit or task definition without
+  installing. `-status` and `-uninstall` report on and remove the unit or task
+  on Linux and Windows. The Linux output names `loginctl enable-linger`.
+- `source` and `sink` accept `--detach-console`, which the installed Windows
+  task passes so the daemon releases its console window.
+
 ### Changed
 
+- `install-service` on Windows no longer prints an elevated `schtasks /sc
+  onlogon /rl highest` command. Use `-print` to see the task definition.
 - Building from source now requires Go 1.27.4, the floor set by tailscale.com
   1.106.1. (#115)
 - CI pins GitHub Actions and golangci-lint, uses read-only workflow permissions

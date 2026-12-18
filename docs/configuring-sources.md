@@ -16,8 +16,9 @@ Firefox browsers skips the keyring check in `agentpantry doctor`.
 
 On Windows, `kind = "chromium"` decrypts `v10` cookies using the DPAPI-unwrapped
 key from the profile's `Local State`. `agentpantry install-service` on Windows
-prints a Scheduled Task command (agentpantry is a console app, so it runs as a
-logon task rather than an SCM service). A Windows sink supports the sidecar,
+registers a Scheduled Task for the current user without elevation. It is a logon
+task rather than a Windows service because the Chrome profile, the DPAPI scope
+and the loopback DevTools port belong to the user's interactive session. A Windows sink supports the sidecar,
 secrets, and adapter surfaces, plus the real-Chrome re-encrypt surface described
 next.
 
@@ -49,7 +50,8 @@ fingerprint on both ends before the first sync). Run `agentpantry status`
 on either machine to print the active role, peer, key path, surfaces, and the
 configured allow/deny domains. To run the source or sink as a persistent
 background service, use `agentpantry install-service`, which writes a systemd
-user unit and prints the commands to enable it.
+user unit and prints the commands to enable it, or registers a logon task on
+Windows. See [service installation](operating.md#service-installation-and-upgrades).
 
 The `examples/` directory has copyable source and sink configs for Chromium,
 Firefox, CDP, local script-driven captures, Hermes Agent, GitHub CLI, OpenClaw,

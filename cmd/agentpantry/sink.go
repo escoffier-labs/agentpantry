@@ -59,8 +59,12 @@ func cmdSink(args []string) error {
 	fs := flag.NewFlagSet("sink", flag.ExitOnError)
 	cfgPath := fs.String("config", filepath.Join(config.Dir(), "config.toml"), "config path")
 	stdio := fs.Bool("stdio", false, "read frames from stdin instead of listening on a port")
+	detach := fs.Bool("detach-console", false, "Windows: release the console window (set by the installed scheduled task)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *detach {
+		detachConsole()
 	}
 	c, err := loadConfigWarn(*cfgPath)
 	if err != nil {

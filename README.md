@@ -349,7 +349,7 @@ Every path that reads, writes, or exposes cookies and secrets, and what limits i
 - `browser`: launch an automation Chrome pre-seeded with a session.
 - `run`: inject synced secrets into a child process environment.
 - `receipts`: show or verify the local hash-chained sync receipt log.
-- `install-service`: install a systemd user unit, or print a task command on Windows.
+- `install-service`: install a systemd user unit, or register a per-user logon task on Windows. `-print` shows the definition without installing, `-status` reports on it, and `-uninstall` removes it.
 - `version`: print version and build metadata.
 
 ### Detail docs

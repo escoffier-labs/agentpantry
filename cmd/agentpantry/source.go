@@ -63,8 +63,12 @@ func cmdSource(args []string) error {
 	once := fs.Bool("once", false, "sync once, then close the connection and exit")
 	dryRun := fs.Bool("dry-run", false, "print a read-only plan of what this source would capture and where it would send it, then exit")
 	jsonOut := fs.Bool("json", false, "machine-readable JSON output for -dry-run")
+	detach := fs.Bool("detach-console", false, "Windows: release the console window (set by the installed scheduled task)")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *detach {
+		detachConsole()
 	}
 	if *jsonOut && !*dryRun {
 		return errors.New("-json is only supported with -dry-run")
