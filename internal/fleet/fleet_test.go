@@ -492,33 +492,35 @@ func TestParseRejects(t *testing.T) {
 		return strings.Replace(string(good), old, new, 1)
 	}
 	for name, tc := range map[string]struct{ input, want string }{
-		"no version":           {replace("version = 1\n", ""), "version is required"},
-		"future version":       {replace("version = 1", "version = 2"), "unsupported definition version"},
-		"unknown key":          {replace("receipts = true", "receipts = true\nreciepts = true"), "unknown key"},
-		"unknown profile key":  {replace(`allowlist = "google"`, `allowlist = "google"`+"\n"+`denylist = ["x.com"]`), "unknown key"},
-		"miscased key":         {replace("deny = []", "Deny = []"), "must be lowercase"},
-		"bad os":               {replace(`os = "linux"`, `os = "darwin"`), "os must be"},
-		"relative home":        {replace(`home = "/home/agent"`, `home = "agent"`), "absolute path"},
-		"address with port":    {replace("example:0", "example:8787"), "must not carry a port"},
-		"two sinks":            {replace("[hosts.source]", "[hosts.other]\nos = \"linux\"\nrole = \"sink\"\nhome = \"/h\"\naddress = \"x\"\n[hosts.source]"), "both sink hosts"},
-		"no role":              {replace("[hosts.source]", "[hosts.laptop]"), "role must be"},
-		"source with address":  {replace(`home = 'C:\Users\alice'`, `home = 'C:\Users\alice'`+"\naddress = \"x\""), "belong to the sink host"},
-		"empty tailnet":        {replace(`allow_tags = ["tag:agentpantry-source"]`, ""), "identity selector"},
-		"bad duration":         {replace(`"36h"`, `"soon"`), "positive duration"},
-		"bad name":             {replace(`name = "work-github"`, `name = "Work GitHub"`), "must match"},
-		"path in name":         {replace(`name = "work-github"`, `name = "../etc"`), "must match"},
-		"reserved name":        {replace(`name = "work-github"`, `name = "nul"`), "reserved device name"},
-		"duplicate name":       {replace(`name = "personal-mail"`, `name = "work-github"`), "defined twice"},
-		"missing port":         {replace("sink_port = 7801\n", ""), "sink_port must be a port"},
-		"port out of range":    {replace("sink_port = 7801", "sink_port = 70000"), "sink_port must be a port"},
-		"unknown allowlist":    {replace(`allowlist = "google"`, `allowlist = "nope"`), "is not defined"},
-		"bad domain":           {replace(`allow = ["github.com"]`, `allow = ["https://github.com/x"]`), "github.com"},
-		"empty secret name":    {replace(`["GH_TOKEN"]`, `[""]`), "secret"},
-		"verify off domain":    {replace("https://github.com/settings/profile", "https://example.com/"), "outside domain"},
-		"verify without lane":  {replace("lane_cdp_port = 9401\n", ""), "need lane_cdp_port"},
-		"no profiles":          {"version = 1\n[hosts.source]\nos=\"linux\"\nhome=\"/a\"\n[hosts.sink]\nos=\"linux\"\nhome=\"/b\"\naddress=\"x\"\n", "no [[profile]]"},
-		"not toml":             {"version = ", ""},
-		"secret-looking field": {replace("[defaults]", "[defaults]\npsk = \"00\""), "unknown key"},
+		"no version":              {replace("version = 1\n", ""), "version is required"},
+		"future version":          {replace("version = 1", "version = 2"), "unsupported definition version"},
+		"unknown key":             {replace("receipts = true", "receipts = true\nreciepts = true"), "unknown key"},
+		"unknown profile key":     {replace(`allowlist = "google"`, `allowlist = "google"`+"\n"+`denylist = ["x.com"]`), "unknown key"},
+		"miscased key":            {replace("deny = []", "Deny = []"), "must be lowercase"},
+		"bad os":                  {replace(`os = "linux"`, `os = "darwin"`), "os must be"},
+		"relative home":           {replace(`home = "/home/agent"`, `home = "agent"`), "absolute path"},
+		"address with port":       {replace("example:0", "example:8787"), "must not carry a port"},
+		"two sinks":               {replace("[hosts.source]", "[hosts.other]\nos = \"linux\"\nrole = \"sink\"\nhome = \"/h\"\naddress = \"x\"\n[hosts.source]"), "both sink hosts"},
+		"no role":                 {replace("[hosts.source]", "[hosts.laptop]"), "role must be"},
+		"source with address":     {replace(`home = 'C:\Users\alice'`, `home = 'C:\Users\alice'`+"\naddress = \"x\""), "belong to the sink host"},
+		"tailnet bind, no policy": {replace("[hosts.sink.tailnet]\nallow_tags = [\"tag:agentpantry-source\"]\n", ""), "identity selectors"},
+		"bad ipv6 address":        {replace("sink.tailnet.example:0", "[not-an-ip]"), "bracketed IPv6"},
+		"empty tailnet":           {replace(`allow_tags = ["tag:agentpantry-source"]`, ""), "identity selector"},
+		"bad duration":            {replace(`"36h"`, `"soon"`), "positive duration"},
+		"bad name":                {replace(`name = "work-github"`, `name = "Work GitHub"`), "must match"},
+		"path in name":            {replace(`name = "work-github"`, `name = "../etc"`), "must match"},
+		"reserved name":           {replace(`name = "work-github"`, `name = "nul"`), "reserved device name"},
+		"duplicate name":          {replace(`name = "personal-mail"`, `name = "work-github"`), "defined twice"},
+		"missing port":            {replace("sink_port = 7801\n", ""), "sink_port must be a port"},
+		"port out of range":       {replace("sink_port = 7801", "sink_port = 70000"), "sink_port must be a port"},
+		"unknown allowlist":       {replace(`allowlist = "google"`, `allowlist = "nope"`), "is not defined"},
+		"bad domain":              {replace(`allow = ["github.com"]`, `allow = ["https://github.com/x"]`), "github.com"},
+		"empty secret name":       {replace(`["GH_TOKEN"]`, `[""]`), "secret"},
+		"verify off domain":       {replace("https://github.com/settings/profile", "https://example.com/"), "outside domain"},
+		"verify without lane":     {replace("lane_cdp_port = 9401\n", ""), "need lane_cdp_port"},
+		"no profiles":             {"version = 1\n[hosts.source]\nos=\"linux\"\nhome=\"/a\"\n[hosts.sink]\nos=\"linux\"\nhome=\"/b\"\naddress=\"x\"\n", "no [[profile]]"},
+		"not toml":                {"version = ", ""},
+		"secret-looking field":    {replace("[defaults]", "[defaults]\npsk = \"00\""), "unknown key"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := Parse([]byte(tc.input))
@@ -618,4 +620,35 @@ func FuzzParse(f *testing.F) {
 			}
 		}
 	})
+}
+
+func TestDialHost(t *testing.T) {
+	for in, want := range map[string]string{
+		"sink.example":   "sink.example",
+		"sink.example:0": "sink.example",
+		"[fd7a::1]":      "fd7a::1",
+		"[fd7a::1]:0":    "fd7a::1",
+		"100.64.0.1":     "100.64.0.1",
+	} {
+		if got, err := dialHost(in); err != nil || got != want {
+			t.Errorf("dialHost(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, in := range []string{"", "fd7a::1", "sink.example:8787", "[fd7a::1]:8787", "[127.0.0.1]", "a b"} {
+		if got, err := dialHost(in); err == nil {
+			t.Errorf("dialHost(%q) = %q, want an error", in, got)
+		}
+	}
+}
+
+func TestPortKeyFoldsSpellings(t *testing.T) {
+	if portKey("p", "localhost", "9222") != portKey("p", "127.0.0.1", "09222") {
+		t.Error("localhost:9222 and 127.0.0.1:09222 should be one endpoint")
+	}
+	if portKey("p", "::1", "9222") != portKey("p", "127.0.0.1", "9222") {
+		t.Error("::1 and 127.0.0.1 are both loopback")
+	}
+	if portKey("p", "10.0.0.1", "9222") == portKey("p", "10.0.0.2", "9222") {
+		t.Error("different remote hosts are different endpoints")
+	}
 }

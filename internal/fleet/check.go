@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/escoffier-labs/agentpantry/internal/config"
@@ -193,7 +195,11 @@ func (d *Definition) Check(opts CheckOptions) (Report, error) {
 	}
 	findings = append(findings, checkConfigs(dir, names, onDisk, host.OS, disk)...)
 	if disk {
-		findings = append(findings, extraOnDisk(layout, known)...)
+		extra, err := extraOnDisk(layout, known)
+		if err != nil {
+			return Report{}, err
+		}
+		findings = append(findings, extra...)
 	}
 
 	seen := map[string]bool{}
@@ -287,16 +293,28 @@ func checkConfigs(dir string, names []string, data map[string][]byte, hostOS str
 				if s == "sidecar" {
 					// An unset sidecar_path is the one default file every
 					// such config shares.
-					sidecars[fold(c.SidecarPath)] = append(sidecars[fold(c.SidecarPath)], name)
+					path := c.SidecarPath
+					if path != "" && disk {
+						// The config's paths are this machine's: two
+						// spellings of one file are one sidecar.
+						path = filepath.Clean(path)
+					}
+					sidecars[fold(path)] = append(sidecars[fold(path)], name)
 				}
 			}
 			if _, port, err := net.SplitHostPort(c.Peer); err == nil {
-				ports["sink listener port "+port] = append(ports["sink listener port "+port], name)
+				// Any bind host: one machine cannot reuse a port safely.
+				key := portKey("sink listener port", "", port)
+				ports[key] = append(ports[key], name)
 			}
 		case RoleSource:
 			for _, b := range c.Browsers {
 				if b.Kind == "cdp" {
-					ports["source CDP endpoint "+b.URL] = append(ports["source CDP endpoint "+b.URL], name)
+					key := "source CDP endpoint " + b.URL
+					if u, err := url.Parse(b.URL); err == nil && u.Port() != "" {
+						key = portKey("source CDP endpoint", strings.ToLower(u.Hostname()), u.Port())
+					}
+					ports[key] = append(ports[key], name)
 				}
 			}
 		}
@@ -336,13 +354,25 @@ func checkConfigs(dir string, names []string, data map[string][]byte, hostOS str
 }
 
 // extraOnDisk reports per-profile directories and key files on this machine
-// that no profile in the definition, enabled or parked, accounts for.
-func extraOnDisk(layout Layout, known map[string]bool) []Finding {
+// that no profile in the definition, enabled or parked, accounts for. A
+// directory that does not exist holds nothing; one that cannot be listed is an
+// error, because an uninspected deployment must not pass as clean.
+func extraOnDisk(layout Layout, known map[string]bool) ([]Finding, error) {
 	var out []Finding
-	for _, root := range []string{layout.DataDir, layout.StateDir, layout.SourceSecretsDir} {
+	list := func(root string) ([]os.DirEntry, error) {
 		entries, err := os.ReadDir(root)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("cannot inspect %s: %w", root, err)
+		}
+		return entries, nil
+	}
+	for _, root := range []string{layout.DataDir, layout.StateDir, layout.SourceSecretsDir} {
+		entries, err := list(root)
+		if err != nil {
+			return nil, err
 		}
 		for _, e := range entries {
 			if e.IsDir() && !known[e.Name()] {
@@ -350,9 +380,9 @@ func extraOnDisk(layout Layout, known map[string]bool) []Finding {
 			}
 		}
 	}
-	entries, err := os.ReadDir(layout.KeysDir)
+	entries, err := list(layout.KeysDir)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	for _, e := range entries {
 		name, ok := strings.CutSuffix(e.Name(), ".key")
@@ -360,5 +390,17 @@ func extraOnDisk(layout Layout, known map[string]bool) []Finding {
 			out = append(out, Finding{ClassExtraProfile, name, "key file the definition does not name: " + filepath.Join(layout.KeysDir, e.Name())})
 		}
 	}
-	return out
+	return out, nil
+}
+
+// portKey names a listener or endpoint so that two spellings of the same
+// port collide: a zero-padded port, or localhost against 127.0.0.1.
+func portKey(what, host, port string) string {
+	if n, err := strconv.Atoi(port); err == nil {
+		port = strconv.Itoa(n)
+	}
+	if ip := net.ParseIP(host); host == "localhost" || (ip != nil && ip.IsLoopback()) {
+		host = "loopback"
+	}
+	return what + " " + net.JoinHostPort(host, port)
 }

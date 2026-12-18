@@ -225,6 +225,13 @@ func TestFleetCheckDriftClasses(t *testing.T) {
 		{"port collision in rendered configs", func(t *testing.T, fx fleetFixture) {
 			fx.editConfig(t, "beta", ":7802", ":7801")
 		}, []string{fleet.ClassPortCollision, fleet.ClassStaleConfig}},
+		{"shared sidecar path, spelled differently", func(t *testing.T, fx fleetFixture) {
+			sep := strings.ReplaceAll(string(filepath.Separator), `\\`, `\\\\`)
+			fx.editConfig(t, "beta", "beta"+sep+"sidecar.db", "beta"+sep+".."+sep+"alpha"+sep+"sidecar.db")
+		}, []string{fleet.ClassSharedSidecar, fleet.ClassStaleConfig}},
+		{"port collision, zero-padded port", func(t *testing.T, fx fleetFixture) {
+			fx.editConfig(t, "beta", ":7802", ":07801")
+		}, []string{fleet.ClassPortCollision, fleet.ClassStaleConfig}},
 		{"receipts off in definition", func(t *testing.T, fx fleetFixture) {
 			fx.redefine(t, "receipts = true", "receipts = false")
 		}, []string{fleet.ClassReceiptsOff, fleet.ClassStaleConfig}},
@@ -362,5 +369,22 @@ func TestFleetCheckBinaryExitCode(t *testing.T) {
 	code, stdout, _ := runCmd(t, bin, "fleet", "check", "-fleet", fx.def, "-host", "sink")
 	if code != fleetExitDrift || !strings.Contains(stdout, "DRIFT "+fleet.ClassMissingConfig+": alpha") {
 		t.Fatalf("drift: exit %d\n%s", code, stdout)
+	}
+}
+
+// A directory fleet check cannot list is not an empty one: the check reports
+// that it could not run instead of passing.
+func TestFleetCheckUnreadableDirectoryCannotRun(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("needs POSIX permission bits and a non-root user")
+	}
+	fx := newFleetFixture(t)
+	if err := os.Chmod(fx.keys, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(fx.keys, 0o700) })
+	code, _, stderr := runFleetCmd("check", "-fleet", fx.def, "-host", "sink")
+	if code != fleetExitCannotRun || !strings.Contains(stderr, "cannot inspect") {
+		t.Fatalf("exit %d, stderr %q", code, stderr)
 	}
 }

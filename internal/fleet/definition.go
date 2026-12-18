@@ -273,6 +273,10 @@ func (d *Definition) validateHosts() error {
 			if _, _, err := net.SplitHostPort(net.JoinHostPort(h.Bind, "1")); err != nil {
 				return fmt.Errorf("hosts.%s: bind %q must be a bare host or IP without a port", name, h.Bind)
 			}
+			if (h.Bind == "tailnet" || h.Bind == "tailnet6") && h.Tailnet == nil {
+				// The sink refuses to start a tailnet listener without one.
+				return fmt.Errorf("hosts.%s: bind %q needs [hosts.%s.tailnet] identity selectors", name, h.Bind, name)
+			}
 			if h.Tailnet != nil {
 				if err := h.Tailnet.Validate(); err != nil {
 					return fmt.Errorf("hosts.%s: %w", name, err)
@@ -296,7 +300,13 @@ func dialHost(address string) (string, error) {
 		return "", errors.New("address is required on the sink host")
 	}
 	host := address
-	if h, port, err := net.SplitHostPort(address); err == nil {
+	if strings.HasPrefix(address, "[") && strings.HasSuffix(address, "]") {
+		// A bracketed IPv6 literal with no port.
+		host = address[1 : len(address)-1]
+		if ip := net.ParseIP(host); ip == nil || ip.To4() != nil {
+			return "", fmt.Errorf("address %q is not a bracketed IPv6 literal", address)
+		}
+	} else if h, port, err := net.SplitHostPort(address); err == nil {
 		if port != "0" {
 			return "", fmt.Errorf("address %q must not carry a port (use host or host:0); each profile's sink_port supplies it", address)
 		}

@@ -27,6 +27,9 @@ agentpantry fleet check  -fleet profiles.toml -host sink
 | `fleet check -host <name> [-dir <dir>] [-disk=false] [-json]` | Validates the definition, compares it with the rendered directory, and inspects key files and per-profile directories. | 0 clean, 1 drift, 2 could not run |
 | `fleet keys -host <name> [-dir <dir>]` | Creates each enabled profile's missing key file, mode `0600`. | 0, 1 if an existing key file is unusable, 2 on any error |
 
+`fleet check` exits 2, not 0, when a key or profile directory exists but cannot
+be listed.
+
 `fleet render` refuses a definition with a port collision, receipts off, or an
 enabled profile with no allow entries, so those faults are never deployed.
 
@@ -109,8 +112,8 @@ Exactly one source host and one sink host.
 | `os` | yes | `"linux"` or `"windows"`. Selects path syntax and layout. |
 | `role` | unless the table is named `source` or `sink` | `"source"` or `"sink"`. |
 | `home` | yes | Absolute home directory of the account that runs agentpantry on that host, in that host's syntax: `/home/agent` or `'C:\Users\alice'`. Environment variables and `~` are not expanded. |
-| `address` | sink only, required | Host name or IP the source dials. No port, or the placeholder `:0`; the port is each profile's `sink_port`. |
-| `bind` | sink only | Listen host. Default `127.0.0.1`. `"tailnet"` listens on the Tailscale IPv4 address. |
+| `address` | sink only, required | Host name or IP the source dials. No port, or the placeholder `:0`; the port is each profile's `sink_port`. Bracket an IPv6 literal: `[fd7a::1]`. |
+| `bind` | sink only | Listen host. Default `127.0.0.1`. `"tailnet"` listens on the Tailscale IPv4 address and requires the `tailnet` table below. |
 | `[hosts.<name>.tailnet]` | sink only | Copied into every sink config's `[tailnet]` table. |
 
 ### `[defaults]`
