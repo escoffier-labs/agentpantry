@@ -70,6 +70,8 @@ func main() {
 		err = cmdRotateKey(args)
 	case "receipts":
 		err = cmdReceipts(args)
+	case "fleet":
+		err = cmdFleet(args)
 	case "help", "-h", "--help":
 		fmt.Print(usageText)
 	default:
@@ -101,6 +103,7 @@ commands:
   browser          launch an automation Chrome pre-seeded with a session
   run              inject synced secrets into a child process environment
   receipts         show or verify the local hash-chained sync receipt log
+  fleet            render, check, and key every profile from one profiles.toml
   install-service  install a systemd user unit (Windows: print a task command)
   version          print version and build metadata
 

@@ -329,11 +329,20 @@ func Save(path string, c Config) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(c); err != nil {
+	data, err := Marshal(c)
+	if err != nil {
 		return err
 	}
-	return privfile.Write(path, buf.Bytes())
+	return privfile.Write(path, data)
+}
+
+// Marshal encodes c as TOML, byte for byte what Save writes.
+func Marshal(c Config) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(c); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
 }
 
 // policyTypo returns an error when an undecoded key looks like a misspelled or

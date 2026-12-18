@@ -21,4 +21,5 @@ Use the same `psk.key` on both machines. Generate it on one side with
 - `sink-hermes.toml`: Sink with the default sidecar plus a Hermes Agent bundle.
 - `sink-storagestate.toml`: Sink that keeps a Playwright/Puppeteer `storageState` file fresh for a scraping or job-hunting browser.
 - `sink-gh-openclaw.toml`: Sink adapters for GitHub CLI and OpenClaw.
+- `fleet/profiles.toml`: fleet definition that `agentpantry fleet render` turns into one config per profile and host. See [docs/fleet.md](../docs/fleet.md).
 - `stdio-ssh.md`: Source-to-sink transport over SSH stdio.

@@ -34,6 +34,41 @@ func GenerateWithBackup(path string, backup bool) (string, error) {
 	return WriteWithBackup(path, key, backup)
 }
 
+// GenerateNew writes a new random 32-byte key as hex to path with 0600 only
+// when nothing exists there. It reports false and leaves path untouched when
+// anything, including a symlink, is already present: the exclusive create is
+// the check, so two callers cannot both win and an existing key is never
+// replaced.
+func GenerateNew(path string) (bool, error) {
+	key := make([]byte, keyLen)
+	if _, err := rand.Read(key); err != nil {
+		return false, err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return false, err
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- key path is intentionally operator-selected.
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	_, err = f.Write([]byte(hex.EncodeToString(key)))
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		// Only the file this call created is removed.
+		_ = os.Remove(path)
+		return false, err
+	}
+	return true, nil
+}
+
 // WriteWithBackup writes a caller-supplied 32-byte key as hex to path with 0600,
 // using the same atomic symlink-refusing path as Generate. Pairing uses this to
 // persist a SPAKE2-derived PSK without inventing a second write primitive.
