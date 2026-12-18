@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
@@ -303,7 +304,8 @@ func dialHost(address string) (string, error) {
 	if strings.HasPrefix(address, "[") && strings.HasSuffix(address, "]") {
 		// A bracketed IPv6 literal with no port.
 		host = address[1 : len(address)-1]
-		if ip := net.ParseIP(host); ip == nil || ip.To4() != nil {
+		// netip accepts what the dialer does: scoped and IPv4-mapped forms too.
+		if ip, err := netip.ParseAddr(host); err != nil || !ip.Is6() {
 			return "", fmt.Errorf("address %q is not a bracketed IPv6 literal", address)
 		}
 	} else if h, port, err := net.SplitHostPort(address); err == nil {

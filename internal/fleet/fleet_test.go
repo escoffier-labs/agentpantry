@@ -624,11 +624,14 @@ func FuzzParse(f *testing.F) {
 
 func TestDialHost(t *testing.T) {
 	for in, want := range map[string]string{
-		"sink.example":   "sink.example",
-		"sink.example:0": "sink.example",
-		"[fd7a::1]":      "fd7a::1",
-		"[fd7a::1]:0":    "fd7a::1",
-		"100.64.0.1":     "100.64.0.1",
+		"sink.example":       "sink.example",
+		"sink.example:0":     "sink.example",
+		"[fd7a::1]":          "fd7a::1",
+		"[fd7a::1]:0":        "fd7a::1",
+		"100.64.0.1":         "100.64.0.1",
+		"[fe80::1%eth0]":     "fe80::1%eth0",
+		"[fe80::1%eth0]:0":   "fe80::1%eth0",
+		"[::ffff:192.0.2.1]": "::ffff:192.0.2.1",
 	} {
 		if got, err := dialHost(in); err != nil || got != want {
 			t.Errorf("dialHost(%q) = %q, %v; want %q", in, got, err, want)
