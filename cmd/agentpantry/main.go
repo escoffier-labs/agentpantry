@@ -257,15 +257,6 @@ the sink accepts both keys for new connections, so sync keeps working:
 	return nil
 }
 
-func loadConfig(args []string) (config.Config, error) {
-	fs := flag.NewFlagSet("cfg", flag.ExitOnError)
-	path := fs.String("config", filepath.Join(config.Dir(), "config.toml"), "config path")
-	if err := fs.Parse(args); err != nil {
-		return config.Config{}, err
-	}
-	return loadConfigWarn(*path)
-}
-
 // loadConfigWarn loads path and prints a stderr warning for each config key
 // the schema does not recognize, so a typo or a key placed under the wrong
 // section is not silently ignored.
