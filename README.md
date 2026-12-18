@@ -349,6 +349,7 @@ Every path that reads, writes, or exposes cookies and secrets, and what limits i
 - `browser`: launch an automation Chrome pre-seeded with a session.
 - `run`: inject synced secrets into a child process environment.
 - `receipts`: show or verify the local hash-chained sync receipt log.
+- `fleet`: render, check, and create keys for every profile's config from one `profiles.toml`.
 - `install-service`: install a systemd user unit, or print a task command on Windows.
 - `version`: print version and build metadata.
 
@@ -356,6 +357,7 @@ Every path that reads, writes, or exposes cookies and secrets, and what limits i
 
 - [Configuring sources and browsers](docs/configuring-sources.md): browser kinds, Windows, app-bound Chrome over CDP
 - [Operating](docs/operating.md): doctor, receipts, status, `status -all`, `verify`, inventory, run, restore, desktop app inspection, stdio, source dry-run plan, reliability, release packaging
+- [Fleet](docs/fleet.md): one `profiles.toml` for every profile, `fleet render`, `fleet check` drift classes, `fleet keys`
 - [Key management and pairing](docs/key-management.md): session handshake, short-code pairing, rotating the pre-shared key
 - [Surfaces, secrets, and adapters](docs/surfaces-and-adapters.md): surfaces, named secrets, `localStorage`, the automation browser, adapter config
 - [Design notes](docs/design-notes.md): the original overview and "Why not something else?"

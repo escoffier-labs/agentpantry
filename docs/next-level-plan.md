@@ -661,6 +661,30 @@ profile has its own allowlist; a shared list is expressed with a named
 `[allowlists.<name>]` table that profiles reference, so sharing is visible in
 the definition.
 
+> **Amended by Slice 1 (implementation).** The schema above is implemented as
+> written, with these additions. The full reference is [docs/fleet.md](fleet.md).
+>
+> - **`home` is required on every host** (`home = 'C:\Users\alice'`,
+>   `home = "/home/agent"`). The renderer writes absolute paths, and a Windows
+>   host's configs are rendered on Linux, where `%LOCALAPPDATA%` and `~` cannot
+>   be expanded for the target account. This is the one change that makes the
+>   example above invalid as written.
+> - `role` on a host is optional when the table is named `source` or `sink`,
+>   and required otherwise. Version 1 takes exactly one host of each role.
+> - Optional `bind` and `[hosts.<name>.tailnet]` on the sink host, because a
+>   sink config needs a listen address and, on a tailnet, identity selectors.
+>   `address` stays the name the source dials.
+> - Optional `enabled = false` on a profile parks it without making its key and
+>   directories look like strays to `fleet check`.
+> - A profile references a shared list with `allowlist = "<name>"`.
+> - `lane_cdp_port`, `verify`, `max_capture_age` and `max_verify_age` are
+>   parsed, validated and covered by the definition digest, but no rendered
+>   config key carries them yet: `internal/config` has no lane or health
+>   fields, and Slices 3 and 4 own adding them.
+> - On a Windows sink the sidecar renders to
+>   `%LOCALAPPDATA%\agentpantry\data\<name>\sidecar.db`; 6.3 gives no Windows
+>   sidecar path because the reference deployment's sink is Linux.
+
 ### 6.3 Paths
 
 | Item | Linux sink | Windows source |

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Added
+
+- `agentpantry fleet` reads one checked-in, secret-free `profiles.toml` and
+  manages every profile's config from it. `fleet render` writes one config per
+  profile for a host, with that host's path syntax whichever OS renders it.
+  `fleet check` exits 1 on drift: missing, stale, or extra configs, extra
+  profile directories and keys, shared keys, shared sidecars, port collisions,
+  receipts off, and empty allowlists. `fleet keys` creates missing per-profile
+  keys with mode `0600` and never overwrites. See [docs/fleet.md](docs/fleet.md).
+
 ### Security
 
 - Config loading rejects unknown keys inside `[domains]` or `[secret_names]`,

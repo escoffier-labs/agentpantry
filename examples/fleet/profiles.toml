@@ -1,0 +1,68 @@
+# Agent Pantry fleet definition. One checked-in file names every synced
+# profile; `agentpantry fleet render` writes each host's per-profile configs
+# from it. This file holds no secrets: keys are created by `fleet keys` and
+# never appear here.
+#
+#   agentpantry fleet check  -fleet profiles.toml -host sink
+#   agentpantry fleet keys   -fleet profiles.toml -host sink
+#   agentpantry fleet render -fleet profiles.toml -host sink -out ~/.config/agentpantry/profiles
+#
+# See docs/fleet.md for every key.
+
+version = 1
+
+# The daily driver. `home` is the home directory of the account that runs
+# agentpantry there, in that host's own path syntax; every rendered path is
+# built under it.
+[hosts.source]
+os = "windows"
+home = 'C:\Users\alice'
+
+# The agent machine. `address` is what the source dials; the port comes from
+# each profile's sink_port. `bind = "tailnet"` listens on this machine's
+# Tailscale IPv4 address, gated by the [hosts.sink.tailnet] selectors.
+[hosts.sink]
+os = "linux"
+home = "/home/agent"
+address = "sink.tailnet.example:0"
+bind = "tailnet"
+
+[hosts.sink.tailnet]
+allow_tags = ["tag:agentpantry-source"]
+
+[defaults]
+receipts = true
+resync_seconds = 300
+max_capture_age = "36h"                # laptop may sleep overnight
+max_verify_age = "8h"
+
+# A shared list is named here and referenced by `allowlist`, so sharing is
+# visible. Deny entries win over every allow entry.
+[allowlists.google]
+allow = ["accounts.google.com", "mail.google.com"]
+deny = ["ads.google.com"]
+
+[[profile]]
+name = "work-github"
+source_cdp_port = 9222
+sink_port = 7801
+lane_cdp_port = 9401
+allow = ["github.com"]
+deny = []
+capture_localstorage = true
+secret_names = ["GH_TOKEN"]
+verify = [{ domain = "github.com", url = "https://github.com/settings/profile" }]
+
+[[profile]]
+name = "personal-mail"
+source_cdp_port = 9223
+sink_port = 7802
+lane_cdp_port = 9402
+allowlist = "google"
+allow = ["calendar.google.com"]
+
+# A parked profile renders nothing, but its name stays known, so its key and
+# directories are not reported as strays by `fleet check`.
+[[profile]]
+name = "old-jobs"
+enabled = false

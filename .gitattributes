@@ -5,3 +5,7 @@
 go.mod text eol=lf
 go.sum text eol=lf
 Makefile text eol=lf
+
+# Fleet golden files are compared byte for byte; rendered configs are LF on
+# every platform.
+internal/fleet/testdata/** text eol=lf

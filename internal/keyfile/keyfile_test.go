@@ -341,3 +341,44 @@ func TestFinishRotationWithoutRotationFails(t *testing.T) {
 		t.Fatal("finish without a rotation in progress must fail")
 	}
 }
+
+func TestGenerateNewNeverReplaces(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "keys", "a.key")
+	created, err := GenerateNew(path)
+	if err != nil || !created {
+		t.Fatalf("created %v, err %v", created, err)
+	}
+	first, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created, err := GenerateNew(path); err != nil || created {
+		t.Fatalf("second call: created %v, err %v", created, err)
+	}
+	if second, err := Load(path); err != nil || string(second) != string(first) {
+		t.Fatalf("existing key changed: %v", err)
+	}
+	if runtime.GOOS == "windows" {
+		return
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode %v, want 0600", info.Mode().Perm())
+	}
+	// A dangling symlink is something already there: it is not followed.
+	target := filepath.Join(dir, "elsewhere.key")
+	link := filepath.Join(dir, "keys", "b.key")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if created, err := GenerateNew(link); err != nil || created {
+		t.Fatalf("symlink: created %v, err %v", created, err)
+	}
+	if _, err := os.Stat(target); !os.IsNotExist(err) {
+		t.Fatalf("GenerateNew wrote through a symlink: %v", err)
+	}
+}
