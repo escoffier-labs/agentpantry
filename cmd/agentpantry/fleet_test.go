@@ -226,7 +226,7 @@ func TestFleetCheckDriftClasses(t *testing.T) {
 			fx.editConfig(t, "beta", ":7802", ":7801")
 		}, []string{fleet.ClassPortCollision, fleet.ClassStaleConfig}},
 		{"shared sidecar path, spelled differently", func(t *testing.T, fx fleetFixture) {
-			sep := strings.ReplaceAll(string(filepath.Separator), `\\`, `\\\\`)
+			sep := strings.ReplaceAll(string(filepath.Separator), `\`, `\\`)
 			fx.editConfig(t, "beta", "beta"+sep+"sidecar.db", "beta"+sep+".."+sep+"alpha"+sep+"sidecar.db")
 		}, []string{fleet.ClassSharedSidecar, fleet.ClassStaleConfig}},
 		{"port collision, zero-padded port", func(t *testing.T, fx fleetFixture) {
