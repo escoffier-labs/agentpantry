@@ -1,6 +1,8 @@
 package service
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -75,6 +77,86 @@ func TestProfileUnitFileName(t *testing.T) {
 
 func TestUnitFileName(t *testing.T) {
 	if got := UnitFileName("sink"); got != "agentpantry-sink.service" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// fakeSystemctl records calls and answers with scripted exit codes per verb.
+type fakeSystemctl struct {
+	calls []string
+	exit  map[string]int
+}
+
+func (f *fakeSystemctl) run(args ...string) (int, error) {
+	f.calls = append(f.calls, strings.Join(args, " "))
+	return f.exit[args[0]], nil
+}
+
+func TestRemoveUnit(t *testing.T) {
+	unit := "agentpantry-sink.service"
+	path := filepath.Join(t.TempDir(), unit)
+
+	f := &fakeSystemctl{}
+	if removed, err := RemoveUnit(f.run, path, unit); err != nil || removed || len(f.calls) != 0 {
+		t.Fatalf("a missing unit must be a no-op: removed=%v err=%v calls=%v", removed, err, f.calls)
+	}
+
+	if err := os.WriteFile(path, []byte("[Unit]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// is-active exits 0 while the unit is still running: keep the file.
+	f = &fakeSystemctl{exit: map[string]int{"disable": 1}}
+	if removed, err := RemoveUnit(f.run, path, unit); err == nil || removed {
+		t.Fatalf("a unit that is still active must not be removed: removed=%v err=%v", removed, err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("unit file must be left in place: %v", err)
+	}
+
+	// Without the user bus every verb fails with 1: nothing was stopped and
+	// nothing is known, so the file stays.
+	f = &fakeSystemctl{exit: map[string]int{"disable": 1, "is-active": 1}}
+	if removed, err := RemoveUnit(f.run, path, unit); err == nil || removed {
+		t.Fatalf("an unreachable manager must not remove the unit: removed=%v err=%v", removed, err)
+	}
+	broken := func(...string) (int, error) { return -1, os.ErrNotExist }
+	if removed, err := RemoveUnit(broken, path, unit); err == nil || removed {
+		t.Fatalf("a systemctl that cannot run must not remove the unit: removed=%v err=%v", removed, err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("unit file must be left in place: %v", err)
+	}
+
+	f = &fakeSystemctl{exit: map[string]int{"is-active": 3}}
+	removed, err := RemoveUnit(f.run, path, unit)
+	if err != nil || !removed {
+		t.Fatalf("removed=%v err=%v", removed, err)
+	}
+	want := []string{"disable --now " + unit, "is-active --quiet " + unit, "daemon-reload"}
+	if strings.Join(f.calls, "|") != strings.Join(want, "|") {
+		t.Fatalf("calls %v, want %v", f.calls, want)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unit file must be gone: %v", err)
+	}
+}
+
+func TestQueryUnit(t *testing.T) {
+	f := &fakeSystemctl{exit: map[string]int{"is-active": 3}}
+	if st := QueryUnit(f.run, "x.service"); !st.Known || !st.Enabled || st.Active {
+		t.Fatalf("got %+v", st)
+	}
+	broken := func(...string) (int, error) { return -1, os.ErrNotExist }
+	if st := QueryUnit(broken, "x.service"); st.Known {
+		t.Fatalf("a systemctl that cannot run must be unknown, got %+v", st)
+	}
+}
+
+func TestLingerGuidance(t *testing.T) {
+	if got := LingerGuidance("chef"); !strings.Contains(got, "loginctl enable-linger chef\n") {
+		t.Fatalf("got %q", got)
+	}
+	if got := LingerGuidance(""); !strings.Contains(got, `loginctl enable-linger "$USER"`) {
 		t.Fatalf("got %q", got)
 	}
 }

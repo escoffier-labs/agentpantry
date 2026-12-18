@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"os/user"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -101,7 +102,7 @@ commands:
   browser          launch an automation Chrome pre-seeded with a session
   run              inject synced secrets into a child process environment
   receipts         show or verify the local hash-chained sync receipt log
-  install-service  install a systemd user unit (Windows: print a task command)
+  install-service  install a systemd user unit or Windows logon task (-print, -status, -uninstall)
   version          print version and build metadata
 
 Run 'agentpantry <command> -h' for command flags.
@@ -256,15 +257,6 @@ the sink accepts both keys for new connections, so sync keeps working:
 	return nil
 }
 
-func loadConfig(args []string) (config.Config, error) {
-	fs := flag.NewFlagSet("cfg", flag.ExitOnError)
-	path := fs.String("config", filepath.Join(config.Dir(), "config.toml"), "config path")
-	if err := fs.Parse(args); err != nil {
-		return config.Config{}, err
-	}
-	return loadConfigWarn(*path)
-}
-
 // loadConfigWarn loads path and prints a stderr warning for each config key
 // the schema does not recognize, so a typo or a key placed under the wrong
 // section is not silently ignored.
@@ -308,10 +300,25 @@ func sidecarDBPath(c config.Config) string {
 func cmdInstallService(args []string) error {
 	fs := flag.NewFlagSet("install-service", flag.ExitOnError)
 	configPathFlag := fs.String("config", filepath.Join(config.Dir(), "config.toml"), "config path")
+	printOnly := fs.Bool("print", false, "print the systemd unit or Windows task definition instead of installing it")
+	uninstall := fs.Bool("uninstall", false, "stop and remove the installed unit or task")
+	status := fs.Bool("status", false, "report whether the unit or task is installed and running")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	c, err := loadConfig(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("install-service: unexpected argument %q", fs.Arg(0))
+	}
+	modes := 0
+	for _, set := range []bool{*printOnly, *uninstall, *status} {
+		if set {
+			modes++
+		}
+	}
+	if modes > 1 {
+		return errors.New("install-service: -print, -uninstall and -status are mutually exclusive")
+	}
+	c, err := loadConfigWarn(*configPathFlag)
 	if err != nil {
 		return err
 	}
@@ -326,55 +333,190 @@ func cmdInstallService(args []string) error {
 	if err != nil {
 		return err
 	}
-	unitName := service.UnitFileNameForConfig(c.Role, cfgPath, defaultCfgPath)
-	if runtime.GOOS == "windows" {
-		bin, err := os.Executable()
-		if err != nil {
-			return err
-		}
-		if taskName := service.WindowsTaskNameForConfig(c.Role, cfgPath, defaultCfgPath); taskName != service.WindowsTaskName(c.Role) {
-			// The old name is still the right one for the default profile, so
-			// this only says how to check; it never prints a delete command.
-			fmt.Fprintf(os.Stderr, "note: this profile now registers as task %q. An earlier version may have registered it as %q. Check that task's action with:\n  schtasks /query /tn %q /v /fo list\nand delete it only if the action uses --config %s\n",
-				taskName, service.WindowsTaskName(c.Role), service.WindowsTaskName(c.Role), cfgPath)
-		}
-		fmt.Println("Register a Scheduled Task by running:")
-		fmt.Println(service.WindowsTaskCommand(service.WindowsTaskNameForConfig(c.Role, cfgPath, defaultCfgPath), c.Role, bin, cfgPath))
-		return nil
-	}
 	bin, err := os.Executable()
 	if err != nil {
 		return err
+	}
+	mode := serviceInstall
+	switch {
+	case *printOnly:
+		mode = servicePrint
+	case *uninstall:
+		mode = serviceUninstall
+	case *status:
+		mode = serviceStatus
+	}
+	if runtime.GOOS == "windows" {
+		return windowsTask(mode, c.Role, bin, cfgPath, defaultCfgPath)
+	}
+	if mode != servicePrint && mode != serviceInstall && runtime.GOOS != "linux" {
+		return fmt.Errorf("install-service: -uninstall and -status are supported on Linux and Windows, not %s", runtime.GOOS)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	return systemdUnit(mode, c.Role, bin, cfgPath, defaultCfgPath, filepath.Join(home, ".config", "systemd", "user"), service.SystemctlUser)
+}
+
+type serviceMode int
+
+const (
+	serviceInstall serviceMode = iota
+	servicePrint
+	serviceUninstall
+	serviceStatus
+)
+
+// windowsTask installs, prints, removes or reports the per-user logon task.
+func windowsTask(mode serviceMode, role, bin, cfgPath, defaultCfgPath string) error {
+	taskName := service.WindowsTaskNameForConfig(role, cfgPath, defaultCfgPath)
+	if mode == serviceInstall || mode == servicePrint {
+		account, sid, err := service.CurrentTaskUser()
+		if err != nil {
+			return err
+		}
+		task := service.WindowsTask{Name: taskName, Role: role, BinPath: bin, ConfigPath: cfgPath, Account: account, SID: sid}
+		if mode == servicePrint {
+			definition, err := service.WindowsTaskXML(task)
+			if err != nil {
+				return err
+			}
+			fmt.Print(definition)
+			fmt.Fprintf(os.Stderr, "save the definition as UTF-16 and register it without elevation with:\n  schtasks /create /tn %q /xml <file> /f\n", taskName)
+			return nil
+		}
+		sched, err := service.NewTaskScheduler()
+		if err != nil {
+			return err
+		}
+		if err := sched.Install(task); err != nil {
+			return fmt.Errorf("%w. If an earlier version registered %q from an elevated prompt, delete it there once (schtasks /delete /tn %q /f) and run install-service again", err, taskName, taskName)
+		}
+		fmt.Printf("registered scheduled task %q for %s: starts at logon, not elevated, restarts on failure\nstart it now with:\n  schtasks /run /tn %q\n", taskName, account, taskName)
+		if legacy := service.WindowsTaskName(role); legacy != taskName {
+			// The old name is still the right one for the default profile, so
+			// this only says how to check; it never deletes that task.
+			fmt.Fprintf(os.Stderr, "note: an earlier version may have registered this profile as %q. Check that task's action with:\n  schtasks /query /tn %q /v /fo list\nand delete it only if the action uses --config %s\n",
+				legacy, legacy, cfgPath)
+		}
+		return nil
+	}
+	sched, err := service.NewTaskScheduler()
+	if err != nil {
+		return err
+	}
+	if mode == serviceUninstall {
+		removed, err := sched.Uninstall(taskName)
+		if err != nil {
+			return err
+		}
+		if removed {
+			fmt.Printf("removed scheduled task %q\n", taskName)
+		} else {
+			fmt.Printf("scheduled task %q is not registered\n", taskName)
+		}
+		return nil
+	}
+	registered, err := sched.Registered(taskName)
+	if err != nil {
+		return err
+	}
+	if !registered {
+		return fmt.Errorf("scheduled task %q is not registered", taskName)
+	}
+	fmt.Printf("scheduled task %q is registered\n", taskName)
+	return sched.Describe(taskName)
+}
+
+// systemdUnit installs, prints, removes or reports the systemd user unit.
+func systemdUnit(mode serviceMode, role, bin, cfgPath, defaultCfgPath, unitDir string, systemctl service.SystemctlRunner) error {
+	unitName := service.UnitFileNameForConfig(role, cfgPath, defaultCfgPath)
+	unitPath := filepath.Join(unitDir, unitName)
+	username := ""
+	if u, err := user.Current(); err == nil {
+		username = u.Username
+	}
+	switch mode {
+	case serviceUninstall:
+		removed, err := service.RemoveUnit(systemctl, unitPath, unitName)
+		if err != nil {
+			return err
+		}
+		if removed {
+			fmt.Printf("stopped and removed %s\n", unitPath)
+		} else {
+			fmt.Printf("%s is not installed\n", unitPath)
+		}
+		return nil
+	case serviceStatus:
+		if _, err := os.Lstat(unitPath); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("%s is not installed", unitPath)
+			}
+			return err
+		}
+		fmt.Printf("unit:    %s\n", unitPath)
+		st := service.QueryUnit(systemctl, unitName)
+		if !st.Known {
+			fmt.Println("enabled: unknown (systemctl --user could not be run)\nactive:  unknown")
+		} else {
+			fmt.Printf("enabled: %s\nactive:  %s\n", yesNo(st.Enabled), yesNo(st.Active))
+		}
+		linger, known := service.LingerEnabled(username)
+		switch {
+		case !known:
+			fmt.Println("linger:  unknown")
+		case linger:
+			fmt.Println("linger:  yes")
+		default:
+			fmt.Print("linger:  no\n" + service.LingerGuidance(shellQuote(username)))
+		}
+		if st.Known && !st.Active {
+			return fmt.Errorf("%s is not active", unitName)
+		}
+		return nil
 	}
 	// The unit file is UTF-8 text. A path that is not would be written with
 	// replacement characters and point somewhere else.
 	if !utf8.ValidString(bin) || !utf8.ValidString(cfgPath) {
 		return fmt.Errorf("install-service: the binary and config paths must be valid UTF-8")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
+	unit := service.SystemdUnit(role, bin, cfgPath)
+	if mode == servicePrint {
+		fmt.Print(unit)
+		return nil
 	}
-	unitDir := filepath.Join(home, ".config", "systemd", "user")
 	if err := os.MkdirAll(unitDir, 0o700); err != nil { // #nosec G703 -- unitDir is fixed under the current user's home directory.
 		return err
 	}
-	unitPath := filepath.Join(unitDir, unitName)
-	if err := os.WriteFile(unitPath, []byte(service.SystemdUnit(c.Role, bin, cfgPath)), 0o600); err != nil { // #nosec G703 -- role is validated, and the unit name is built only from [A-Za-z0-9_-] plus a hex hash, so it has no path separator.
+	if err := os.WriteFile(unitPath, []byte(unit), 0o600); err != nil { // #nosec G703 -- role is validated, and the unit name is built only from [A-Za-z0-9_-] plus a hex hash, so it has no path separator.
 		return err
 	}
 	fmt.Printf("wrote %s\nenable with:\n  systemctl --user daemon-reload\n  systemctl --user enable --now %s\n",
 		unitPath, unitName)
+	if username != "" {
+		fmt.Print(service.LingerGuidance(shellQuote(username)))
+	} else {
+		fmt.Print(service.LingerGuidance(""))
+	}
 	// Earlier versions wrote every profile to the role's default unit name. If
 	// that unit still runs this config, enabling the new one would start a
 	// second daemon on it.
-	if legacy := service.UnitFileName(c.Role); legacy != unitName {
+	if legacy := service.UnitFileName(role); legacy != unitName {
 		if old, rerr := os.ReadFile(filepath.Join(unitDir, legacy)); rerr == nil && legacyUnitRunsConfig(string(old), cfgPath) { // #nosec G304 G703 -- fixed unit name under the user's systemd directory.
 			fmt.Fprintf(os.Stderr, "warning: %s already runs this config under its old name. Stop it first, or two daemons will share the config:\n  systemctl --user disable --now %s\n  rm %s\n",
 				legacy, legacy, shellQuote(filepath.Join(unitDir, legacy)))
 		}
 	}
 	return nil
+}
+
+func yesNo(b bool) string {
+	if b {
+		return "yes"
+	}
+	return "no"
 }
 
 // legacyUnitRunsConfig reports whether a unit written by an earlier version

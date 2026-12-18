@@ -370,8 +370,52 @@ timer. Dial, handshake, or initial sync failures return a nonzero exit status.
 ## Service installation and upgrades
 
 `agentpantry install-service --config <path>` uses the config's role to
-write a systemd user unit or print a Windows Scheduled Task registration
-command. The default config uses `agentpantry-source.service` or
+write a systemd user unit or register a Windows Scheduled Task. Three flags
+change what it does, and only one can be given at a time:
+
+- `-print` prints the systemd unit or the task definition and installs nothing.
+- `-status` reports on the installed unit or task and exits non-zero when it is
+  not installed. On Linux it also exits non-zero when the unit is not active.
+- `-uninstall` stops and removes the unit or task. It does nothing when there
+  is none.
+
+`-status` and `-uninstall` are supported on Linux and Windows.
+
+On Linux the installer writes the unit and prints the `systemctl --user`
+commands that enable it. A user unit stops at logout and does not start at boot
+unless lingering is on, so the output also names `loginctl enable-linger`.
+`-status` prints whether the unit is enabled and active and whether lingering
+is on. `-uninstall` runs `systemctl --user disable --now`, deletes the unit
+file and reloads systemd. It leaves the file in place, and exits non-zero, if
+the unit is still active afterwards or if the user manager cannot say whether
+it is, for example from a shell without a user session bus.
+
+On Windows the installer registers the task itself by running
+`schtasks /create /xml` with a definition it renders. No elevated prompt is
+needed and the task never runs elevated. The task:
+
+- starts when the current user logs on, and runs only while that user is
+  logged on, with the user's standard token;
+- restarts up to three times, one minute apart, when the process exits with a
+  failure;
+- has no execution time limit and is not stopped on battery power;
+- is hidden in Task Scheduler, and passes `--detach-console` so the daemon
+  releases its console window. The daemon's log output is not visible while it
+  runs this way; use `agentpantry status` and `agentpantry doctor`.
+
+It is a Scheduled Task and not a Windows service: a service runs in session 0
+as SYSTEM or a service account, which cannot use the user's DPAPI scope and
+should not reach into the user's browser.
+
+Installing does not start the task. Log off and on, or run the printed
+`schtasks /run` command. Installing again replaces the task of the same name.
+`-status` prints `schtasks`' own report, which is in the system language.
+`-uninstall` ends the running instance and deletes the task. A task that an
+earlier version's printed command created from an elevated prompt may refuse to
+be replaced or deleted without elevation. Delete it once from an elevated
+prompt with `schtasks /delete /tn <name> /f`, then install again.
+
+Names are unchanged, so an upgrade replaces the existing entry. The default config uses `agentpantry-source.service` or
 `agentpantry-sink.service` on systemd and the same names without `.service` on
 Windows. A non-default config uses `agentpantry-<role>-<name>-<hash>`, with
 `.service` appended on systemd. The installer derives `<name>` from the
@@ -384,7 +428,7 @@ config but wrote the default config path into the unit or task. On systemd,
 inspect `ExecStart`. Disable and remove the old unit if it duplicates the
 new one. The
 installer prints the cleanup commands when it recognizes a matching legacy
-unit. On Windows, use the printed `schtasks /query` command to inspect the
+unit. On Windows, use the `schtasks /query` command the installer prints to inspect the
 legacy task action. Keep the role-based entry if it still serves the default
 config. Retire it only after confirming it is redundant or no longer needed.
 
