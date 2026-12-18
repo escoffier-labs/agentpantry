@@ -316,7 +316,8 @@ func dialHost(address string) (string, error) {
 	} else if strings.Contains(address, ":") {
 		return "", fmt.Errorf("address %q is not host or host:0 (bracket an IPv6 literal)", address)
 	}
-	if host == "" || strings.ContainsAny(host, " \t/") {
+	// A bracket left in the host, such as in a zone, cannot be dialed.
+	if host == "" || strings.ContainsAny(host, " \t/[]") {
 		return "", fmt.Errorf("address %q has no usable host", address)
 	}
 	return host, nil

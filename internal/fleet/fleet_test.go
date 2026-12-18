@@ -637,7 +637,7 @@ func TestDialHost(t *testing.T) {
 			t.Errorf("dialHost(%q) = %q, %v; want %q", in, got, err, want)
 		}
 	}
-	for _, in := range []string{"", "fd7a::1", "sink.example:8787", "[fd7a::1]:8787", "[127.0.0.1]", "a b"} {
+	for _, in := range []string{"", "fd7a::1", "sink.example:8787", "[fd7a::1]:8787", "[127.0.0.1]", "a b", "[fe80::1%eth0]]", "[fe80::1%[eth0]", "[[fd7a::1]]", "[fe80::1%eth0]]:0"} {
 		if got, err := dialHost(in); err == nil {
 			t.Errorf("dialHost(%q) = %q, want an error", in, got)
 		}
