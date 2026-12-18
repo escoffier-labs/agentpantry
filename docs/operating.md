@@ -386,8 +386,9 @@ commands that enable it. A user unit stops at logout and does not start at boot
 unless lingering is on, so the output also names `loginctl enable-linger`.
 `-status` prints whether the unit is enabled and active and whether lingering
 is on. `-uninstall` runs `systemctl --user disable --now`, deletes the unit
-file and reloads systemd. It leaves the file in place if the unit is still
-active afterwards.
+file and reloads systemd. It leaves the file in place, and exits non-zero, if
+the unit is still active afterwards or if the user manager cannot say whether
+it is, for example from a shell without a user session bus.
 
 On Windows the installer registers the task itself by running
 `schtasks /create /xml` with a definition it renders. No elevated prompt is

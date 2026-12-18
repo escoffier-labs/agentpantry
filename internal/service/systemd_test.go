@@ -113,6 +113,20 @@ func TestRemoveUnit(t *testing.T) {
 		t.Fatalf("unit file must be left in place: %v", err)
 	}
 
+	// Without the user bus every verb fails with 1: nothing was stopped and
+	// nothing is known, so the file stays.
+	f = &fakeSystemctl{exit: map[string]int{"disable": 1, "is-active": 1}}
+	if removed, err := RemoveUnit(f.run, path, unit); err == nil || removed {
+		t.Fatalf("an unreachable manager must not remove the unit: removed=%v err=%v", removed, err)
+	}
+	broken := func(...string) (int, error) { return -1, os.ErrNotExist }
+	if removed, err := RemoveUnit(broken, path, unit); err == nil || removed {
+		t.Fatalf("a systemctl that cannot run must not remove the unit: removed=%v err=%v", removed, err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("unit file must be left in place: %v", err)
+	}
+
 	f = &fakeSystemctl{exit: map[string]int{"is-active": 3}}
 	removed, err := RemoveUnit(f.run, path, unit)
 	if err != nil || !removed {

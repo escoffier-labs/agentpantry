@@ -137,8 +137,9 @@ func QueryUnit(run SystemctlRunner, unit string) UnitStatus {
 }
 
 // RemoveUnit stops and disables unit, deletes its file and reloads systemd.
-// It reports false when the unit file does not exist. A unit that is still
-// active after being stopped is left in place.
+// It reports false when the unit file does not exist. The file is deleted
+// only once systemd says the unit is not running; a unit that is still
+// active, or a manager that cannot be asked, leaves it in place.
 func RemoveUnit(run SystemctlRunner, unitPath, unit string) (bool, error) {
 	if _, err := os.Lstat(unitPath); errors.Is(err, os.ErrNotExist) {
 		return false, nil
@@ -147,10 +148,17 @@ func RemoveUnit(run SystemctlRunner, unitPath, unit string) (bool, error) {
 	}
 	// A unit that was written but never enabled makes this exit non-zero, so
 	// the check that matters is whether anything is still running.
-	if _, err := run("disable", "--now", unit); err == nil {
-		if code, err := run("is-active", "--quiet", unit); err == nil && code == 0 {
-			return false, fmt.Errorf("%s is still active after systemctl --user disable --now; the unit file was left in place", unit)
-		}
+	_, _ = run("disable", "--now", unit)
+	code, err := run("is-active", "--quiet", unit)
+	switch {
+	case err != nil:
+		return false, fmt.Errorf("systemctl --user could not be run, so %s may still be running; the unit file was left in place: %w", unit, err)
+	case code == 0:
+		return false, fmt.Errorf("%s is still active after systemctl --user disable --now; the unit file was left in place", unit)
+	case code != systemctlInactive && code != systemctlNoSuchUnit:
+		// Any other code means the user manager did not answer, for example
+		// from a shell without a user session bus.
+		return false, fmt.Errorf("systemctl --user could not report whether %s is running (exit code %d); the unit file was left in place", unit, code)
 	}
 	if err := os.Remove(unitPath); err != nil {
 		return false, err
@@ -158,6 +166,12 @@ func RemoveUnit(run SystemctlRunner, unitPath, unit string) (bool, error) {
 	_, _ = run("daemon-reload")
 	return true, nil
 }
+
+// Exit codes of "systemctl is-active" for a unit that is not running.
+const (
+	systemctlInactive   = 3
+	systemctlNoSuchUnit = 4
+)
 
 // LingerEnabled reports whether the user's systemd manager outlives their
 // sessions. known is false when loginctl could not answer.
